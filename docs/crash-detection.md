@@ -9,15 +9,15 @@ While someone is driving, their phone sends a GPS fix every few seconds. Family 
 1. The car was going **25 mph or faster**.
 2. Within **about 6 seconds** it's down to **5 mph or less**, which means a slowdown of at least **0.9 g**. Normal hard braking is usually 0.3–0.6 g.
 3. The GPS reading was good (within 40 m).
-4. **A minute later the phone is still stopped and within 100 m.** People who brake hard and drive on are never asked.
+4. **A minute later the phone is still stopped and within 100 m.** This reduces alerts for people who brake hard and drive on.
 
 Only then does it ask.
 
-What doesn't set it off:
+The checks are intended to reduce false alarms from:
 - **Traffic jams:** they slow down gradually.
 - **Hard braking:** too gentle, and the car keeps moving afterward.
 - **Dropping the phone:** GPS speed doesn't change when a phone falls.
-- **GPS jumps:** inaccurate readings are ignored.
+- **GPS jumps:** readings with poor reported accuracy are ignored, but errors can still trigger a false alarm.
 
 ## What happens
 
@@ -25,10 +25,13 @@ What doesn't set it off:
 |---|---|
 | 0 s | The phone sounds an **alarm** (even on silent) and a voice asks **"Are you OK?"**. Big buttons appear: **I'm OK** / **Need help**. |
 | 30 s | A reminder alarm sounds. |
-| 60 s | No answer: **the other adults are alerted** with the person's name and location, and a notice appears in Home Assistant. |
-| Any time | **I'm OK** cancels everything. **Need help** alerts the family right away. |
+| 60 s | No answer: eligible adults whose active Home Assistant login may see the person are alerted; a generic notice appears in Home Assistant. |
+| Any time | **I'm OK** cancels everything. **Need help** triggers the alert right away. |
 
-Every crash check also fires a Home Assistant event, `family_locator_crash`, so you can add your own actions (flash lights, announce on speakers, and so on).
+When the check escalates (or **Need help** is pressed), it fires the global Home Assistant event
+`family_locator_crash`, not when the initial question is asked. The event contains only a `test`
+flag, not the person's identity or location. Automations listening for it can add actions such as
+flashing lights; other Home Assistant event listeners can also observe it.
 
 ### Requirements
 - The **Home Assistant app** signed in on the driver's phone (for the alarm) and on the adults' phones (for the alert).

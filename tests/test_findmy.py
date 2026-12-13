@@ -19,6 +19,17 @@ CLIENT_ID = "https://example.com/app"
 APPLE_PW = "correct horse battery staple"
 
 
+def test_installed_pyicloud_constructs_without_authentication(tmp_path, monkeypatch):
+    import pyicloud
+
+    def unexpected_auth(*_args, **_kwargs):
+        raise AssertionError("Construction must not authenticate")
+
+    monkeypatch.setattr(pyicloud.PyiCloudService, "authenticate", unexpected_auth)
+    api = fm._service("example@example.invalid", None, str(tmp_path))
+    assert isinstance(api, pyicloud.PyiCloudService)
+
+
 class _Content:
     def __init__(self, body):
         self.body = body

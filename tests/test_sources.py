@@ -5,14 +5,20 @@ The idea comes from Family Map by woody4165 (github.com/VicB3C/family-map).
 
 from __future__ import annotations
 
+import asyncio
+import json
 import time
 
+import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from homeassistant.core import HomeAssistant
+from homeassistant.core import Event, HomeAssistant, State
 from homeassistant.setup import async_setup_component
 
+from custom_components.family_locator import lifecycle
 from custom_components.family_locator.const import DOMAIN, SOURCE_OWNTRACKS
+from custom_components.family_locator.crypto import encrypt_payload
+from tests.test_encrypted_reply import _Req
 
 CLIENT_ID = "https://example.com/app"
 GOOGLE = "device_tracker.google_maps_1234567890"
@@ -109,6 +115,44 @@ async def test_only_their_own_unused_trackers(hass, hass_ws_client, hass_admin_u
     assert not r["success"] and r["error"]["code"] == "source_in_use"
 
 
+@pytest.mark.parametrize("operation", ["set", "add"])
+async def test_concurrent_tracker_assignment_has_one_owner(hass, hass_ws_client, hass_admin_user, monkeypatch, operation):
+    fl = await _setup(hass)
+    _google(hass, GOOGLE, 41.40, -82.20)
+    for mid in ("nana", "pop"):
+        hass.states.async_set(f"person.{mid}", "not_home", {"device_trackers": [GOOGLE]})
+        if operation == "set":
+            await fl.async_add_member(mid.title(), person=f"person.{mid}")
+    one = await _ws(hass, hass_ws_client, hass_admin_user)
+    two = await _ws(hass, hass_ws_client, hass_admin_user)
+    entered, release = asyncio.Event(), asyncio.Event()
+    original = fl.async_set_source
+    arrivals = 0
+
+    async def simultaneous(mid, source):
+        nonlocal arrivals
+        arrivals += 1
+        if arrivals == 2:
+            entered.set()
+        await release.wait()
+        await original(mid, source)
+
+    monkeypatch.setattr(fl, "async_set_source", simultaneous)
+    if operation == "set":
+        args = [{"type": "family_locator/set_source", "member": mid, "source": GOOGLE} for mid in ("nana", "pop")]
+    else:
+        args = [{"type": "family_locator/add", "name": mid.title(), "person": f"person.{mid}", "source": GOOGLE}
+                for mid in ("nana", "pop")]
+    tasks = [asyncio.create_task(_call(ws, **arg)) for ws, arg in zip((one, two), args)]
+    await asyncio.wait_for(entered.wait(), 10)
+    release.set()
+    results = await asyncio.gather(*tasks)
+    assert sum(result["success"] for result in results) == 1
+    assert next(result for result in results if not result["success"])["error"]["code"] == "source_in_use"
+    owners = [mid for mid, member in fl.members.items() if fl.source_of(member) == GOOGLE]
+    assert len(owners) == 1 and fl._sources[GOOGLE] == owners[0]
+
+
 async def test_only_admins_change_sources(hass, hass_ws_client):
     fl = await _setup(hass)
     hass.states.async_set("person.nana", "not_home", {"device_trackers": [GOOGLE]})
@@ -121,18 +165,59 @@ async def test_only_admins_change_sources(hass, hass_ws_client):
 
 async def test_owntracks_reports_ignored_while_on_another_source(hass):
     fl = await _setup(hass)
+    await hass.config.async_update(external_url="https://family.example.com")
     _google(hass, GOOGLE, 41.40, -82.20)
     hass.states.async_set("person.nana", "not_home", {"device_trackers": [GOOGLE]})
     m = await fl.async_add_member("Nana", person="person.nana")
+    await fl.async_create_invite("nana")
+
+    def request(lat, tst):
+        body = {"_type": "location", "lat": lat, "lon": 10.0, "tst": tst}
+        return _Req({"_type": "encrypted", "data": encrypt_payload(m["enc_key"], json.dumps(body))})
+
+    response = await fl._handle_location_hook(hass, m["webhook_id"], request(10.0, int(time.time()) - 20))
+    assert response.status == 200 and m["connected"]
     await fl.async_set_source("nana", GOOGLE)
-    class Req:
-        headers = {"User-Agent": "Owntracks-Android"}
+    before = dict(fl.last["nana"])
+    rows = await hass.async_add_executor_job(fl.db.track, "nana", 0, int(time.time()) + 60)
+    response = await fl._handle_location_hook(hass, m["webhook_id"], request(11.0, int(time.time()) + 1))
+    assert response.status == 200
+    assert fl.last["nana"] == before
+    assert await hass.async_add_executor_job(fl.db.track, "nana", 0, int(time.time()) + 60) == rows
 
-        async def json(self):
-            return [{"_type": "location", "lat": 10.0, "lon": 10.0, "tst": int(time.time())}]
 
-    await fl._handle_location_hook(hass, m["webhook_id"], Req())
-    assert fl.last["nana"]["lat"] == 41.40
+@pytest.mark.parametrize("change", ["owntracks", "other", "switch_back", "removed", "replaced"])
+async def test_queued_tracker_event_rechecked_after_source_change(hass, change):
+    fl = await _setup(hass)
+    _google(hass, GOOGLE, 41.40, -82.20)
+    _google(hass, GOOGLE2, 41.30, -82.10)
+    await fl.async_add_member("Nana")
+    await fl.async_set_source("nana", GOOGLE)
+    old = hass.states.get(GOOGLE)
+    new = State(GOOGLE, "not_home", {"latitude": 41.49, "longitude": -82.29})
+
+    async with lifecycle.member_lock(fl, "nana"):
+        fl._on_source_state(Event("state_changed", {
+            "entity_id": GOOGLE, "old_state": old, "new_state": new,
+        }))
+        await asyncio.sleep(0)
+        if change in ("owntracks", "switch_back"):
+            await fl._async_set_source_locked("nana", SOURCE_OWNTRACKS)
+            if change == "switch_back":
+                await fl._async_set_source_locked("nana", GOOGLE)
+        elif change == "other":
+            await fl._async_set_source_locked("nana", GOOGLE2)
+        else:
+            await fl._async_remove_member_locked("nana", delete_history=False)
+            if change == "replaced":
+                await fl.async_add_member("Nana")
+                await fl._async_set_source_locked("nana", GOOGLE)
+        before = dict(fl.last["nana"]) if "nana" in fl.last else None
+        rows = await hass.async_add_executor_job(fl.db.track, "nana", 0, int(time.time()) + 60)
+
+    await hass.async_block_till_done()
+    assert fl.last.get("nana") == before
+    assert await hass.async_add_executor_job(fl.db.track, "nana", 0, int(time.time()) + 60) == rows
 
 
 async def test_crash_check_only_for_owntracks(hass):

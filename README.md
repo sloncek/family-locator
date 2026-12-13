@@ -19,10 +19,10 @@ Free and open source. Works with **iPhone and Android** through the free [OwnTra
 
 | | |
 |---|---|
-| 📍 **Live family map** | Everyone on one map (street, satellite or 3D) with their place, speed and phone battery. Each pin shows their status, like "Driving · 45 mph" or "School · 20 min". |
+| 📍 **Live family map** | See locations, speed and phone battery. Street, satellite and 3D map backgrounds require external location services. Each pin shows their status, like "Driving · 45 mph" or "School · 20 min". |
 | 🚗 **Driving and walking** | Shows "Driving" or "Walking" while someone is moving, then the place name when they arrive. |
-| 🛣️ **Real drive time home** | Distance and time home **by road**, never a straight line. |
-| 🧭 **Trips** | Every trip is logged with start, end, miles, time, average and top speed. Trip lines follow the real roads. |
+| 🛣️ **Real drive time home** | Distance and time home **by road** when external location services are enabled and available. |
+| 🧭 **Trips** | Trips are logged with start, end, miles, time, average and top speed. Road matching requires external location services. |
 | 🌲 **Off-road aware** | Leave the road on an ATV or a trail and the line follows exactly where you went instead of jumping to the nearest road. |
 | 📶 **No-signal gaps filled in** | The phone saves its path while it has no signal and sends it later. The map draws that stretch as a dotted line. |
 | 🪫 **"No signal" vs "Phone dead"** | If a phone goes quiet, Family Locator checks on it. It tells you whether the phone lost signal or the battery died, using the last battery reading. |
@@ -32,6 +32,10 @@ Free and open source. Works with **iPhone and Android** through the free [OwnTra
 | 🔐 **Permissions per login** | Choose who each login can see, whether they see trip history, and whether they can follow someone live. |
 | 🔗 **2-minute setup** | Send a one-time link. They install OwnTracks and tap Connect. |
 | 🔒 **End-to-end encrypted** | Each location is encrypted on the phone and can only be unlocked by your Home Assistant. |
+
+External location services are off by default. Without them the map has a blank background and
+road matching and road-based drive times are unavailable. Enable them explicitly in the integration
+options to use public map and routing providers; see [SECURITY.md](SECURITY.md).
 
 <p align="center">
   <img src="images/live.jpg" width="32%" alt="Follow a drive live">
@@ -61,7 +65,7 @@ The full details, including which free map services see which coordinates, are i
 - **While driving:** the phone sends a GPS fix every few seconds (OwnTracks "Move" mode). Speed, heading and the trip line update live.
 - **While parked:** it switches to a battery-saving mode and only reports when the phone moves.
 - **Switching modes is automatic.** Leaving a saved place or picking up speed turns live tracking on. Stopping for a few minutes turns it off. When you follow someone on the map, their phone goes live for 15 minutes.
-- **Trips are matched to real roads**, except where nobody drives on a road (off-road, trails, shortcuts across a field).
+- **With external location services enabled**, trips can be matched to roads; off-road stretches remain based on recorded points. Matching depends on service availability and GPS quality.
 - **iPhone and Android use the same accuracy settings.**
 
 GPS is only as good as the phone's view of the sky. Inside buildings, a location can be off by 20–100 m.
@@ -70,7 +74,7 @@ GPS is only as good as the phone's view of the sky. Inside buildings, a location
 
 ## What you need
 
-1. **Home Assistant 2025.1 or newer.**
+1. **Home Assistant 2026.10.4 or newer.** Dependency compatibility is tested against 2026.10.4; later Home Assistant releases may change their shared dependency pins.
 2. **A way for phones to reach your Home Assistant from outside your home.** You need one of these:
    - **Home Assistant Cloud (Nabu Casa).** This is the easiest: Family Locator uses it automatically. Phones talk to it through private, random cloud addresses.
    - **A Cloudflare Tunnel** (free) with your own domain.
@@ -199,9 +203,9 @@ Details and limits are in [SECURITY.md](SECURITY.md#authentication-and-authoriza
 
 See **[docs/crash-detection.md](docs/crash-detection.md)** for how it decides and how to test it.
 
-In short: if a phone goes from **25+ mph to almost stopped within about 6 seconds** with a strong slowdown (around 0.9 g), and is still stopped a minute later, that phone gets a loud alarm and a spoken "Are you OK?". It works even on silent (iPhone needs Critical Alerts allowed for the Home Assistant app). Traffic jams, normal hard braking, dropped phones and bad GPS don't set it off.
+In short: if a phone goes from **25+ mph to almost stopped within about 6 seconds** with a strong slowdown (around 0.9 g), and is still stopped a minute later, that phone gets a loud alarm and a spoken "Are you OK?". It works even on silent (iPhone needs Critical Alerts allowed for the Home Assistant app). The checks reduce false alarms from normal stops and inaccurate GPS, but cannot eliminate them.
 
-If nobody taps **I'm OK** within 60 seconds, the other adults get an alert with the location. **Need help** alerts them immediately.
+If nobody taps **I'm OK** within 60 seconds, eligible adults with permission to see the person are alerted. **Need help** triggers the alert immediately.
 
 To test it on one phone (nobody else is alerted), go to **Developer tools → Actions**, choose **Family Locator: Test crash alert** and pick the person under **Member**. Or switch to **YAML mode** and run:
 

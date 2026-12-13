@@ -10,16 +10,13 @@ permissions:
 
 jobs:
   pytest:
-    name: Pytest (Python ${{ matrix.python }})
-    strategy:
-      matrix:
-        python: ["3.13", "3.14"]
+    name: Pytest (Python 3.14)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
-          python-version: ${{ matrix.python }}
+          python-version: "3.14"
       - name: Install test requirements
         run: |
           pip install -r requirements_test.txt
@@ -28,6 +25,8 @@ jobs:
           FRONTEND=$(python -c "import json, importlib.resources as r; print(json.loads((r.files('homeassistant.components.frontend') / 'manifest.json').read_text())['requirements'][0])")
           echo "Installing $FRONTEND"
           pip install "$FRONTEND"
+          python -c "from importlib.metadata import version; assert version('homeassistant') == '2026.10.4'; assert version('PyNaCl') == '1.6.2'; assert version('pyicloud') == '2.7.0'"
+          pip check
       - run: pytest -q
 
   frontend-security:

@@ -10,8 +10,9 @@ import voluptuous as vol
 from homeassistant.components import websocket_api
 from homeassistant.core import HomeAssistant, callback
 
-from . import access
+from . import access, lifecycle
 from .const import DOMAIN, INVITE_HOURS, SOURCE_FINDMY, SOURCE_OWNTRACKS, WATCH_DEFAULT_MINUTES
+from .hub import SourceInUse
 
 
 def _fl(hass: HomeAssistant):
@@ -107,25 +108,38 @@ async def ws_add(hass: HomeAssistant, connection, msg: dict[str, Any]) -> None:
     fl = _fl(hass)
     if fl is None:
         return _not_ready(connection, msg)
+    await lifecycle.async_finish(_add_member(fl, connection, msg))
+
+
+async def _add_member(fl, connection, msg: dict[str, Any]) -> None:
     src = msg["source"]
+    if src not in (SOURCE_OWNTRACKS, SOURCE_FINDMY):
+        cand = {c["id"]: c for c in fl._source_candidates("", {"person": msg.get("person")})}
+        if src not in cand or cand[src].get("in_use_by"):
+            return connection.send_error(
+                msg["id"], "bad_source",
+                "That tracker isn't one of this person's, or it already locates someone else",
+            )
+    invite_prepared = await fl.async_prepare_invite(msg["findmy_backup"]) if src == SOURCE_OWNTRACKS else None
+    findmy_prepared = await fl.findmy.async_prepare_link() if src == SOURCE_FINDMY else None
     m = await fl.async_add_member(msg["name"], msg["kid"], msg.get("person"))
     if src == SOURCE_OWNTRACKS:
-        inv = await fl.async_create_invite(m["id"], msg["hours"], findmy_backup=msg["findmy_backup"])
+        inv = await fl.async_create_invite(m["id"], msg["hours"], findmy_backup=msg["findmy_backup"],
+                                           prepared=invite_prepared)
         return connection.send_result(msg["id"], {"member": fl.member_info(m["id"]), "invite": inv})
     if src == SOURCE_FINDMY:
         # Find My only: their setup link is just the Apple sign-in, done by them.
-        link = await fl.findmy.async_create_link(m["id"], "only", msg["hours"])
+        link = await fl.findmy.async_create_link(m["id"], "only", msg["hours"], prepared=findmy_prepared)
         await fl.async_set_source(m["id"], SOURCE_FINDMY)
         return connection.send_result(msg["id"], {"member": fl.member_info(m["id"]), "invite": link})
     # Located by a tracker Home Assistant already has: no OwnTracks setup link.
-    cand = {c["id"]: c for c in fl.source_candidates(m["id"])}
-    if src not in cand or cand[src].get("in_use_by"):
-        await fl.async_remove_member(m["id"])
+    try:
+        await fl.async_set_source(m["id"], src)
+    except SourceInUse:
+        await fl.async_remove_member(m["id"], delete_history=False, cleanup_findmy=False)
         return connection.send_error(
-            msg["id"], "bad_source",
-            "That tracker isn't one of this person's, or it already locates someone else",
+            msg["id"], "source_in_use", "That tracker already locates someone else",
         )
-    await fl.async_set_source(m["id"], src)
     connection.send_result(msg["id"], {"member": fl.member_info(m["id"]), "invite": None})
 
 
@@ -295,7 +309,10 @@ async def ws_set_source(hass: HomeAssistant, connection, msg: dict[str, Any]) ->
             return connection.send_error(msg["id"], "bad_source", "That tracker isn't one of this person's trackers")
         if cand[src].get("in_use_by"):
             return connection.send_error(msg["id"], "source_in_use", "That tracker already locates someone else")
-    await fl.async_set_source(mid, src)
+    try:
+        await fl.async_set_source(mid, src)
+    except SourceInUse:
+        return connection.send_error(msg["id"], "source_in_use", "That tracker already locates someone else")
     connection.send_result(msg["id"], fl.member_info(mid))
 
 

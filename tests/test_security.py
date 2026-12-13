@@ -115,8 +115,10 @@ async def test_expired_invite_and_copied_credentials_cannot_connect(hass):
 
 async def test_reinvite_and_revoke_rotate_even_unconnected_phones(hass):
     fl, m, inv = await phone(hass)
+    old_invite = inv["token"]
     old_hook, old_key = m['webhook_id'], m['enc_key']
     inv = await fl.async_create_invite(m['id'])
+    assert inv["token"] != old_invite and f"fljoin_{inv['token']}" in inv["url"]
     assert old_hook != m['webhook_id'] and old_key != m['enc_key']
     old_hook, old_key = m['webhook_id'], m['enc_key']
     await fl.async_revoke_invites(m['id'])
@@ -256,6 +258,85 @@ async def test_https_is_required_when_generating_urls(hass):
     await hass.config.async_update(external_url='http://family.example.com')
     with pytest.raises(NoURLAvailableError):
         await fl.async_public_url('test')
+
+
+@pytest.mark.parametrize("source,backup,fail_at", [
+    ("owntracks", False, 1), ("owntracks", True, 2), ("findmy", False, 1),
+])
+async def test_add_with_unavailable_public_url_has_no_side_effects(
+    hass, hass_ws_client, hass_admin_user, monkeypatch, source, backup, fail_at,
+):
+    fl, member, invite = await phone(hass)
+    original_data = json.loads(json.dumps(fl.data))
+    await hass.async_add_executor_job(fl.db.delete_member, "new")
+    await hass.async_add_executor_job(fl.db.add, "new", {**location(), "received": int(time.time()), "backfilled": 0})
+    rows = await hass.async_add_executor_job(fl.db.track, "new", 0, int(time.time()) + 60)
+    calls = 0
+
+    async def public_url(_hook):
+        nonlocal calls
+        calls += 1
+        if calls == fail_at:
+            raise NoURLAvailableError
+        return "https://example.com/hook"
+
+    monkeypatch.setattr(fl, "async_public_url", public_url)
+    refresh = await hass.auth.async_create_refresh_token(hass_admin_user, "https://example.com/app")
+    ws = await hass_ws_client(hass, hass.auth.async_create_access_token(refresh))
+    await ws.send_json_auto_id({"type": "family_locator/add", "name": "New", "source": source, "findmy_backup": backup})
+    result = await ws.receive_json()
+    assert not result["success"]
+    assert fl.data == original_data and member["id"] in fl.members and invite["token"] in fl.data["invites"]
+    assert await hass.async_add_executor_job(fl.db.track, "new", 0, int(time.time()) + 60) == rows
+
+
+@pytest.mark.parametrize("operation", ["invite", "invite_backup", "findmy"])
+async def test_reissue_with_unavailable_public_url_preserves_existing_links(hass, monkeypatch, operation):
+    fl, member, invite = await phone(hass)
+    link = await fl.findmy.async_create_link(member["id"], "backup")
+    original_data = json.loads(json.dumps(fl.data))
+    calls = 0
+
+    async def public_url(_hook):
+        nonlocal calls
+        calls += 1
+        if operation != "invite_backup" or calls == 2:
+            raise NoURLAvailableError
+        return "https://example.com/hook"
+
+    monkeypatch.setattr(fl, "async_public_url", public_url)
+    with pytest.raises(NoURLAvailableError):
+        if operation == "findmy":
+            await fl.findmy.async_create_link(member["id"], "backup")
+        else:
+            await fl.async_create_invite(member["id"], findmy_backup=operation == "invite_backup")
+    assert fl.data == original_data
+    assert invite["token"] in fl.data["invites"] and link["token"] in fl.findmy.links
+
+
+@pytest.mark.parametrize("operation", ["invite", "findmy"])
+async def test_cancelled_reissue_during_failed_url_lookup_preserves_existing_links(hass, monkeypatch, operation):
+    fl, member, invite = await phone(hass)
+    link = await fl.findmy.async_create_link(member["id"], "backup")
+    original_data = json.loads(json.dumps(fl.data))
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def unavailable(_hook):
+        entered.set()
+        await release.wait()
+        raise NoURLAvailableError
+
+    monkeypatch.setattr(fl, "async_public_url", unavailable)
+    work = (fl.async_create_invite(member["id"]) if operation == "invite"
+            else fl.findmy.async_create_link(member["id"], "backup"))
+    task = asyncio.create_task(work)
+    await entered.wait()
+    task.cancel()
+    release.set()
+    with pytest.raises(NoURLAvailableError):
+        await task
+    assert fl.data == original_data
+    assert invite["token"] in fl.data["invites"] and link["token"] in fl.findmy.links
 
 
 async def test_resource_limits_preserve_pending_commands(hass):

@@ -2,21 +2,26 @@
 
 ## 0.7.0 (hardened fork)
 
+- Require Home Assistant 2026.10.4 or newer and align tested shared dependencies with that release.
+- Ignore queued tracker events after a source change or member replacement.
+- Prevent simultaneous assignment of one tracker to multiple members.
+- Resolve setup URLs before creating a member or replacing existing invitations.
 - Require encrypted OwnTracks requests from first connection; reject malformed and replayed requests before side effects.
 - Enforce phone reply visibility using the linked HA login; use restrictive defaults for unconfigured logins.
 - Rotate credentials for all reissued/revoked open invitations and enforce expiration on first connection.
 - Validate coordinates/telemetry/timestamps, bound requests, protect setup pages and database file permissions.
 - Make public maps, geocoding and routing opt-in; remove persistent browser location caches.
 - Clean up abandoned Apple sessions, serialize sign-in steps and restore pending links after restart.
-- Bind crash-notification actions to random per-case tokens. Raise audited dependency minimums while following HA Core constraints; pin CI action wrappers.
+- Bind crash-notification actions to random per-case tokens. Raise dependency minimums and pin CI action wrappers.
 - Read [the security review](docs/security-review.md) and [upgrade guide](docs/security-upgrade.md) before upgrading.
 
 ## 0.6.0
 - **iPhones with Find My.** An iPhone can be located through Apple's Find My, either as a **backup for OwnTracks**
   (recommended) or as the person's **only** source. Find My keeps working even if someone closes all their apps.
   - **They sign in themselves.** Each person signs in to their own Apple Account on their setup link, enters Apple's
-    code and picks their iPhone. The password is used once and never saved or shown to anyone; Home Assistant keeps
-    only Apple's session. Only the person being located needs an iPhone.
+    code and picks their iPhone. The integration does not intentionally persist or log the password, but it passes
+    through Home Assistant and any HTTPS-terminating proxy; both must be trusted. Home Assistant stores an
+    account-scoped Apple session. Only the person being located needs an iPhone.
   - **Adding someone:** tick **Also use Find My as a backup (iPhone)**, or choose **iPhone Find My** under
     "How to find them". **Already on the map:** Phones → the person → **Add Find My backup** or **Change source**.
   - **Backup:** when OwnTracks goes quiet for 15 minutes, Find My fills in (every minute while they move, 5 minutes

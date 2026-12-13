@@ -99,20 +99,26 @@ class FindMyService:
             webhook.async_unregister(self.hass, _hook(token))
 
     # ---------- links ----------
-    async def async_create_link(self, mid: str, mode: str, hours: int = LINK_HOURS) -> dict[str, Any]:
-        async with lifecycle.member_lock(self.fl, mid):
-            return await lifecycle.async_finish(self._async_create_link_locked(mid, mode, hours))
-
-    async def _async_create_link_locked(self, mid: str, mode: str, hours: int = LINK_HOURS) -> dict[str, Any]:
-        """A setup link for just the Find My step. mode: backup (OwnTracks stays) or only."""
-        for token, link in list(self.links.items()):
-            if link["member"] == mid:
-                await self._drop(token)
+    async def async_prepare_link(self) -> tuple[str, str]:
         token = secrets.token_urlsafe(18)
+        return token, await self.fl.async_public_url(_hook(token))
+
+    async def async_create_link(self, mid: str, mode: str, hours: int = LINK_HOURS,
+                                prepared: tuple[str, str] | None = None) -> dict[str, Any]:
+        async with lifecycle.member_lock(self.fl, mid):
+            return await lifecycle.async_finish(self._async_create_link_locked(mid, mode, hours, prepared))
+
+    async def _async_create_link_locked(self, mid: str, mode: str, hours: int = LINK_HOURS,
+                                        prepared: tuple[str, str] | None = None) -> dict[str, Any]:
+        """A setup link for just the Find My step. mode: backup (OwnTracks stays) or only."""
+        token, url = prepared or await self.async_prepare_link()
+        for old_token, link in list(self.links.items()):
+            if link["member"] == mid:
+                await self._drop(old_token)
         self.links[token] = {"member": mid, "mode": mode, "expires": int(time.time() + hours * 3600), "used": False, "tries": 0}
         self._register(token)
         await self.fl.async_save()
-        return {"token": token, "url": await self.fl.async_public_url(_hook(token)),
+        return {"token": token, "url": url,
                 "expires": self.links[token]["expires"], "member": mid}
 
     async def async_link_url(self, token: str) -> str:

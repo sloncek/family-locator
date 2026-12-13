@@ -101,6 +101,10 @@ MOVE_CFG = {
 }
 
 
+class SourceInUse(Exception):
+    """A tracker is already assigned to another member."""
+
+
 class FamilyLocator:
     """The running Family Locator service."""
 
@@ -125,6 +129,7 @@ class FamilyLocator:
         self.findmy: FindMyService | None = None
         self._src_unsub = None
         self._sources: dict[str, str] = {}  # tracker entity -> member, for people not located by OwnTracks
+        self._source_versions: dict[str, int] = {}
         # Driving reports: end time of the last event fired per member and kind (no repeats),
         # this week's totals for the sensors, and who has new points since those were worked out.
         self._ev_last: dict[str, dict[str, int]] = {}
@@ -445,7 +450,9 @@ class FamilyLocator:
 
     def source_candidates(self, mid: str) -> list[dict[str, Any]]:
         """What could locate this person: their OwnTracks phone, and the GPS trackers on their Home Assistant person."""
-        m = self.members[mid]
+        return self._source_candidates(mid, self.members[mid])
+
+    def _source_candidates(self, mid: str, m: dict[str, Any]) -> list[dict[str, Any]]:
         out = [{
             "id": SOURCE_OWNTRACKS, "kind": "owntracks", "name": "OwnTracks",
             "ready": bool(m.get("connected")), "encrypted": True,
@@ -485,6 +492,12 @@ class FamilyLocator:
         Their trips so far stay where they are, whichever source recorded them.
         """
         m = self.members[mid]
+        # Keep the ownership check and assignment below in one event-loop turn.
+        if source.startswith("device_tracker.") and any(
+            oid != mid and self.source_of(other) == source for oid, other in self.members.items()
+        ):
+            raise SourceInUse(source)
+        self._source_versions[mid] = self._source_versions.get(mid, 0) + 1
         if source != SOURCE_OWNTRACKS:
             self._set_mode(mid, MODE_SIGNIFICANT)  # don't leave their OwnTracks phone in live mode
         self.watch_until.pop(mid, None)
@@ -512,15 +525,18 @@ class FamilyLocator:
         old, new = event.data["old_state"], event.data["new_state"]
         mid = self._sources.get(event.data["entity_id"])
         # Coming back from unavailable is an old position restored at startup, not a new fix.
-        if mid and new and old and old.state != "unavailable":
-            self.hass.async_create_task(self._tracker_point(mid, new))
+        if mid and new and old and old.state != "unavailable" and (member := self.members.get(mid)):
+            version = self._source_versions.get(mid, 0)
+            self.hass.async_create_task(self._tracker_point(mid, new, member, version))
 
-    async def _tracker_point(self, mid: str, st: State) -> None:
+    async def _tracker_point(self, mid: str, st: State, member: dict[str, Any], version: int) -> None:
         async with lifecycle.member_lock(self, mid):
-            await lifecycle.async_finish(self._tracker_point_locked(mid, st))
+            if self.members.get(mid) is member and self._source_versions.get(mid, 0) == version:
+                await lifecycle.async_finish(self._tracker_point_locked(mid, st))
 
     async def _tracker_point_locked(self, mid: str, st: State) -> None:
-        if mid not in self.members or st.state in ("unknown", "unavailable"):
+        m = self.members.get(mid)
+        if not m or self.source_of(m) != st.entity_id or st.state in ("unknown", "unavailable"):
             return
         a = st.attributes
         if a.get("latitude") is None or a.get("longitude") is None:
@@ -529,7 +545,6 @@ class FamilyLocator:
         tst = int(seen or time.time())
         lat, lon = _num(a.get("latitude")), _num(a.get("longitude"))
         vel = None
-        m = self.members[mid]
         if (m.get("source_kind") or self.source_kind(self.source_of(m))) == "app":
             speed = _num(a.get("speed"))  # m/s from the Home Assistant app; Google Maps has none
             vel = speed * 3.6 if speed is not None else None
@@ -590,16 +605,18 @@ class FamilyLocator:
         async_dispatcher_send(self.hass, SIGNAL_MEMBER_UPDATED.format(mid))
         return m
 
-    async def async_remove_member(self, mid: str, delete_history: bool = True) -> None:
+    async def async_remove_member(self, mid: str, delete_history: bool = True, *,
+                                  cleanup_findmy: bool = True) -> None:
         async with lifecycle.member_lock(self, mid):
-            await lifecycle.async_finish(self._async_remove_member_locked(mid, delete_history))
+            await lifecycle.async_finish(self._async_remove_member_locked(mid, delete_history, cleanup_findmy))
 
-    async def _async_remove_member_locked(self, mid: str, delete_history: bool) -> None:
-        if self.findmy:
+    async def _async_remove_member_locked(self, mid: str, delete_history: bool, cleanup_findmy: bool = True) -> None:
+        if self.findmy and cleanup_findmy:
             await self.findmy._async_stop_locked(mid)
         if delete_history:
             await self.hass.async_add_executor_job(self.db.delete_member, mid)
         m = self.members.pop(mid)
+        self._source_versions.pop(mid, None)
         webhook.async_unregister(self.hass, m["webhook_id"])
         for token, inv in list(self.data["invites"].items()):
             if inv["member"] == mid:
@@ -613,30 +630,41 @@ class FamilyLocator:
         if dev := reg.async_get_device(identifiers={(DOMAIN, mid)}):
             reg.async_remove_device(dev.id)
 
-    async def async_create_invite(self, mid: str, hours: int = INVITE_HOURS, findmy_backup: bool = False) -> dict[str, Any]:
+    async def async_prepare_invite(self, findmy_backup: bool = False) -> tuple[str, str, tuple[str, str] | None]:
+        token = secrets.token_urlsafe(18)
+        url = await self.async_public_url(_invite_hook_id(token))
+        try:
+            findmy = await self.findmy.async_prepare_link() if findmy_backup and self.findmy else None
+        except BaseException:
+            await lifecycle.async_finish(self._delete_cloudhook(_invite_hook_id(token)))
+            raise
+        return token, url, findmy
+
+    async def async_create_invite(self, mid: str, hours: int = INVITE_HOURS, findmy_backup: bool = False,
+                                  prepared: tuple[str, str, tuple[str, str] | None] | None = None) -> dict[str, Any]:
         async with lifecycle.member_lock(self, mid):
             return await lifecycle.async_finish(
-                self._async_create_invite_locked(mid, hours, findmy_backup)
+                self._async_create_invite_locked(mid, hours, findmy_backup, prepared)
             )
 
-    async def _async_create_invite_locked(self, mid: str, hours: int, findmy_backup: bool) -> dict[str, Any]:
+    async def _async_create_invite_locked(self, mid: str, hours: int, findmy_backup: bool,
+                                         prepared: tuple[str, str, tuple[str, str] | None] | None = None) -> dict[str, Any]:
         """New one-time setup link. Re-inviting also rotates the phone's secret."""
         m = self.members[mid]
-        for token, inv in list(self.data["invites"].items()):
+        token, url, fm_prepared = prepared or await self.async_prepare_invite(findmy_backup)
+        for old_token, inv in list(self.data["invites"].items()):
             if inv["member"] == mid:
-                await self._drop_invite(token)
+                await self._drop_invite(old_token)
         # Rotate even if a setup link was opened but the phone never connected.
         await self._rotate_phone_locked(mid)
         # The setup-page request omits the key fragment; the administrator API response
         # still contains it and must travel over a trusted connection (see SECURITY.md).
-        token = secrets.token_urlsafe(18)
         inv = {"member": mid, "created": int(time.time()), "expires": int(time.time() + hours * 3600), "used": False}
         if findmy_backup and self.findmy:
-            inv["fm"] = (await self.findmy._async_create_link_locked(mid, "backup", hours))["token"]
+            inv["fm"] = (await self.findmy._async_create_link_locked(mid, "backup", hours, fm_prepared))["token"]
         self.data["invites"][token] = inv
         self._register_invite_hook(token)
         await self._save()
-        url = await self.async_public_url(_invite_hook_id(token))
         return {"token": token, "url": f"{url}#k={m['enc_key']}", "expires": inv["expires"], "member": mid}
 
     async def _rotate_phone(self, mid: str) -> None:
