@@ -56,7 +56,7 @@ async def test_got_it_clears_the_alert_and_tells_the_family(hass):
     fl._companion = lambda m: (phones.get(m.get("id")), None, None, None)
     sent = []
     fl.safety._notify = lambda svc, title, msg, data: sent.append((svc, title, msg, data))
-    fl.safety.cases["dad"] = {"stage": "alerted", "t": time.time(), "lat": 41.4, "lon": -82.2,
+    fl.safety.cases["dad"] = {"stage": "done", "action_token": "test-nonce", "t": time.time(), "lat": 41.4, "lon": -82.2,
                               "from_mph": 45, "g": 0, "test": False}
 
     mom = await hass.auth.async_create_user("Mom")
@@ -64,7 +64,7 @@ async def test_got_it_clears_the_alert_and_tells_the_family(hass):
     fl.members["mom"]["person"] = "person.mom"
 
     def tap(user_id):
-        fl.safety._on_action(Event("mobile_app_notification_action", {"action": ACTION_ACK + "dad"},
+        fl.safety._on_action(Event("mobile_app_notification_action", {"action": ACTION_ACK + "dad:test-nonce"},
                                    context=Context(user_id=user_id)))
 
     tap(mom.id)

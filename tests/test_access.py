@@ -73,15 +73,15 @@ async def test_admin_sees_and_does_everything(hass, hass_ws_client, hass_admin_u
     assert r["success"]
     kid = next(u for u in r["result"]["logins"] if u["name"] == "Kid")
     assert kid["persons"] == ["person.kid"]
-    assert kid["perms"] == {"see": "all", "history": "own", "live": False}
+    assert kid["perms"] == {"see": [], "history": "own", "live": False}
 
 
 async def test_new_login_defaults_to_own_trips_and_no_live(hass, hass_ws_client, family):
     _fl, kid = family
     ws = await _client(hass, hass_ws_client, kid)
     r = await _call(ws, type="family_locator/members")
-    assert {m["id"] for m in r["result"]["members"]} == {"mom", "dad", "kid"}
-    assert r["result"]["me"] == {"see": "all", "history": "own", "live": False}
+    assert {m["id"] for m in r["result"]["members"]} == {"kid"}
+    assert r["result"]["me"] == {"see": [], "history": "own", "live": False}
     assert (await _call(ws, type="family_locator/track", member="kid", start=0))["success"]
     r = await _call(ws, type="family_locator/track", member="mom", start=0)
     assert not r["success"] and r["error"]["code"] == "unauthorized"
@@ -138,16 +138,16 @@ async def test_watch_service_is_admin_only(hass, hass_admin_user, family):
     assert "dad" in fl.watch_until
 
 
-async def test_upgrade_keeps_existing_logins_fully_working(hass, hass_ws_client, hass_storage):
+async def test_upgrade_requires_explicit_grants_for_existing_logins(hass, hass_ws_client, hass_storage):
     """Updating from 0.2.x: logins that already existed keep everything they could do."""
     teen = await hass.auth.async_create_user("Teen", group_ids=["system-users"])
     hass_storage[STORAGE_KEY] = {"version": 1, "minor_version": 1, "key": STORAGE_KEY, "data": {"members": {}, "invites": {}}}
     fl = await _setup(hass)
-    assert fl.data["access"][teen.id] == {"see": "all", "history": "all", "live": True}
+    assert teen.id not in fl.data["access"]
     _person(hass, "mom")
     ws = await _client(hass, hass_ws_client, teen)
-    assert (await _call(ws, type="family_locator/track", member="mom", start=0))["success"]
-    assert (await _call(ws, type="family_locator/watch", member="mom"))["success"]
+    assert not (await _call(ws, type="family_locator/track", member="mom", start=0))["success"]
+    assert not (await _call(ws, type="family_locator/watch", member="mom"))["success"]
 
     # A family member's login added after the update starts limited.
     later = await hass.auth.async_create_user("Guest", group_ids=["system-users"])
@@ -216,16 +216,16 @@ async def test_crash_alert_speed_follows_units(hass, family):
     assert fl.speed_text(45) == "72 km/h"
 
 
-async def test_wall_display_sees_everything_by_default(hass, hass_ws_client, hass_admin_user, family):
+async def test_wall_display_needs_an_explicit_grant(hass, hass_ws_client, hass_admin_user, family):
     """A login with no phone (wall display, tablet) sees like an admin, but can't change anything."""
     _fl, _kid = family
     tablet = await hass.auth.async_create_user("Kitchen tablet", group_ids=["system-users"])
     hass.states.async_set("person.tablet", "unknown", {"user_id": tablet.id, "device_trackers": []})
     ws = await _client(hass, hass_ws_client, tablet)
     r = await _call(ws, type="family_locator/members")
-    assert r["result"]["me"] == {"see": "all", "history": "all", "live": True}
-    assert (await _call(ws, type="family_locator/track", member="mom", start=0))["success"]
-    assert (await _call(ws, type="family_locator/watch", member="dad"))["success"]
+    assert r["result"]["me"] == {"see": [], "history": "own", "live": False}
+    assert not (await _call(ws, type="family_locator/track", member="mom", start=0))["success"]
+    assert not (await _call(ws, type="family_locator/watch", member="dad"))["success"]
     r = await _call(ws, type="family_locator/access/set", user_id=tablet.id, see="all", history="all", live=True)
     assert not r["success"]  # still not an admin
 
@@ -233,7 +233,7 @@ async def test_wall_display_sees_everything_by_default(hass, hass_ws_client, has
     admin = await _client(hass, hass_ws_client, hass_admin_user)
     logins = (await _call(admin, type="family_locator/access/list"))["result"]["logins"]
     row = next(u for u in logins if u["id"] == tablet.id)
-    assert row["phone"] is False and row["perms"]["history"] == "all"
+    assert row["phone"] is False and row["perms"]["history"] == "own"
     await _call(admin, type="family_locator/access/set", user_id=tablet.id, see="all", history="none", live=False)
     assert not (await _call(ws, type="family_locator/track", member="mom", start=0))["success"]
 

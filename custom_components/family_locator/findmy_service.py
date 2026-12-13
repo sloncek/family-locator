@@ -29,6 +29,7 @@ from . import findmy as fm
 from .const import DOMAIN, SIGNAL_MEMBER_UPDATED, SOURCE_FINDMY, SOURCE_OWNTRACKS
 from .i18n import from_accept_language, tr
 from .page import render_findmy_page
+from .http_security import SETUP_HEADERS, read_json_limited
 
 if TYPE_CHECKING:
     from .hub import FamilyLocator
@@ -48,6 +49,10 @@ NUDGE_METERS = 300
 QUIET_HOURS = (22, 7)
 
 
+def _json(data, *, status=200):
+    return web.json_response(data, status=status, headers=SETUP_HEADERS)
+
+
 def _hook(token: str) -> str:
     return f"flfm_{token}"
 
@@ -57,6 +62,7 @@ class FindMyService:
         self.fl = fl
         self.hass: HomeAssistant = fl.hass
         self.base = self.hass.config.path(".storage", "family_locator_findmy")
+        self._signing: set[str] = set()
         self._api: dict[str, Any] = {}          # member -> signed-in session (in memory only)
         self._pending: dict[str, dict] = {}      # link token -> sign-in in progress
         self._next: dict[str, float] = {}        # member -> when to check Find My next
@@ -83,6 +89,9 @@ class FindMyService:
                 self._ot_last[mid] = p["tst"]
                 self._ot_pt[mid] = p
 
+    async def async_cleanup_startup(self) -> None:
+        await self.hass.async_add_executor_job(_clean_pending_folders, self.base)
+
     def unload(self) -> None:
         for token in self.links:
             webhook.async_unregister(self.hass, _hook(token))
@@ -105,9 +114,25 @@ class FindMyService:
 
     async def _drop(self, token: str) -> None:
         self.links.pop(token, None)
-        self._pending.pop(token, None)
+        await self._discard_pending(token)
         webhook.async_unregister(self.hass, _hook(token))
         await self.fl._delete_cloudhook(_hook(token))
+
+    async def _discard_pending(self, token: str) -> None:
+        self._pending.pop(token, None)
+        await self.hass.async_add_executor_job(fm.forget, self.base, f"pending_{token}")
+
+    async def async_cleanup(self, now: float) -> None:
+        changed = False
+        for token, link in list(self.links.items()):
+            if token not in self._signing and (link["expires"] <= now or link.get("used")):
+                await self._drop(token)
+                changed = True
+        for token, pend in list(self._pending.items()):
+            if token not in self._signing and now - pend["t"] > PENDING_SECONDS:
+                await self._discard_pending(token)
+        if changed:
+            await self.fl.async_save()
 
     @callback
     def _register(self, token: str) -> None:
@@ -125,32 +150,52 @@ class FindMyService:
         if request.method == "GET":
             m = self.fl.members[link["member"]] if ok else None
             return web.Response(text=render_findmy_page(m, link and link.get("mode"), lang), content_type="text/html",
-                                headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
+                                headers=SETUP_HEADERS)
         if not ok:
-            return web.json_response({"state": "error", "msg": tr("This link has expired", lang)})
+            return _json({"state": "error", "msg": tr("This link has expired", lang)})
+        if (getattr(request, "content_length", None) or 0) > 16384:
+            return _json({"state": "error", "msg": "Bad request"}, status=413)
         try:
-            body = await request.json()
-        except ValueError:
-            return web.json_response({"state": "error", "msg": "Bad request"})
+            body = await read_json_limited(request, 16384)
+        except web.HTTPRequestEntityTooLarge:
+            return _json({"state": "error", "msg": "Bad request"}, status=413)
+        except (ValueError, UnicodeDecodeError, RecursionError):
+            return _json({"state": "error", "msg": "Bad request"}, status=400)
+        if not isinstance(body, dict):
+            return _json({"state": "error", "msg": "Bad request"}, status=400)
+        if token in self._signing:
+            return _json({"state": "error", "msg": "Sign-in in progress"}, status=429)
         step = body.get("step")
         mid = link["member"]
+        self._signing.add(token)
         try:
+            if step in ("code", "resend", "pick"):
+                pend = self._pending.get(token)
+                if not pend or time.time() - pend["t"] > PENDING_SECONDS:
+                    await self._discard_pending(token)
+                    return _json({"state": "signin", "msg": "Sign in again."})
             if step == "signin":
-                return web.json_response(await self._step_signin(token, link, mid, body, lang))
+                return _json(await self._step_signin(token, link, mid, body, lang))
             if step == "code":
-                return web.json_response(await self._step_code(token, link, body, lang))
+                return _json(await self._step_code(token, link, body, lang))
             if step == "resend":
                 pend = self._pending.get(token)
+                if pend and time.time() - pend.get("sent", 0) < 60:
+                    return _json({"state": "code", "msg": "Please wait a minute before requesting another code."}, status=429)
+                if pend:
+                    pend["sent"] = time.time()
                 sent = bool(pend) and await self.hass.async_add_executor_job(fm.send_code, pend["api"])
-                return web.json_response({"state": "code", "msg": tr("New code sent.", lang) if sent else tr("Couldn't send a new code. Try again in a minute.", lang)})
+                return _json({"state": "code", "msg": tr("New code sent.", lang) if sent else tr("Couldn't send a new code. Try again in a minute.", lang)})
             if step == "pick":
-                return web.json_response(await self._step_pick(token, link, mid, body, lang))
+                return _json(await self._step_pick(token, link, mid, body, lang))
         except fm.SignInFailed as err:
-            return web.json_response({"state": "error", "msg": tr(str(err), lang)})
+            return _json({"state": "error", "msg": tr(str(err), lang)})
         except Exception:  # noqa: BLE001 - never leak details (or a password) to the page or the log
             _LOGGER.warning("Find My sign-in step %s failed for %s", step, mid)
-            return web.json_response({"state": "error", "msg": tr("Something went wrong. Try again in a minute.", lang)})
-        return web.json_response({"state": "error", "msg": "Bad request"})
+            return _json({"state": "error", "msg": tr("Something went wrong. Try again in a minute.", lang)})
+        finally:
+            self._signing.discard(token)
+        return _json({"state": "error", "msg": "Bad request"})
 
     async def _tried(self, token: str, link: dict[str, Any]) -> bool:
         link["tries"] = link.get("tries", 0) + 1
@@ -162,21 +207,35 @@ class FindMyService:
         return False
 
     async def _step_signin(self, token, link, mid, body, lang) -> dict[str, Any]:
+        if link.get("attempts", 0) >= 10:
+            await self._drop(token)
+            await self.fl.async_save()
+            return {"state": "error", "msg": "Too many tries. Ask for a new link."}
+        link["attempts"] = link.get("attempts", 0) + 1
+        await self.fl.async_save()
         apple_id = str(body.get("apple_id") or "").strip()
         password = str(body.get("password") or "")
         if not apple_id or not password:
             return {"state": "error", "msg": tr("Enter your Apple Account email and password.", lang)}
-        folder = await self.hass.async_add_executor_job(fm.folder_for, self.base, f"pending_{token[:8]}")
+        await self._discard_pending(token)
+        folder = await self.hass.async_add_executor_job(fm.folder_for, self.base, f"pending_{token}")
         try:
             api, needs_code = await self.hass.async_add_executor_job(fm.sign_in, apple_id, password, folder)
         except fm.SignInFailed:
+            await self._discard_pending(token)
             if await self._tried(token, link):
                 return {"state": "error", "msg": tr("Too many tries. Ask for a new link.", lang)}
+            raise
+        except Exception:
+            await self._discard_pending(token)
             raise
         finally:
             password = ""  # noqa: F841 - drop our reference right away
             body.pop("password", None)
-        self._pending[token] = {"api": api, "apple_id": apple_id, "folder": folder, "t": time.time()}
+        if token not in self.links or link["expires"] <= time.time() or mid not in self.fl.members:
+            await self._discard_pending(token)
+            return {"state": "error", "msg": "This link has expired"}
+        self._pending[token] = {"api": api, "apple_id": apple_id, "folder": folder, "t": time.time(), "sent": time.time()}
         if needs_code:
             sent = await self.hass.async_add_executor_job(fm.send_code, api)
             return {"state": "code", "msg": "" if sent else tr("Apple didn't send a code. Tap Send a new code.", lang)}
@@ -302,9 +361,6 @@ class FindMyService:
             self._next[mid] = now + every
             self._busy.add(mid)
             self.hass.async_create_task(self._check(mid, fresh))
-        for token, pend in list(self._pending.items()):
-            if now - pend["t"] > PENDING_SECONDS:
-                self._pending.pop(token, None)
 
     async def _check(self, mid: str, fresh: bool) -> None:
         try:
@@ -396,6 +452,12 @@ class FindMyService:
 
     def _last_ot_point(self, mid: str) -> dict[str, Any] | None:
         return self._ot_pt.get(mid)
+
+
+def _clean_pending_folders(base: str) -> None:
+    from pathlib import Path
+    for folder in Path(base).glob("pending_*"):
+        fm.forget(base, folder.name)
 
 
 def _move(src: str, base: str, mid: str) -> None:

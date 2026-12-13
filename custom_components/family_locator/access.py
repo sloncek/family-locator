@@ -23,13 +23,10 @@ if TYPE_CHECKING:
 
 HISTORY_CHOICES = ("all", "own", "none")
 
-# Everyone who already had a login when permissions arrived keeps doing what they could before.
+# New and unconfigured non-admin logins see only themselves. Wall displays need an explicit grant.
+NEW_LOGIN: dict[str, Any] = {"see": [], "history": "own", "live": False}
 FULL: dict[str, Any] = {"see": "all", "history": "all", "live": True}
-# A person's login added after that starts here until an admin opens Permissions and allows more.
-NEW_LOGIN: dict[str, Any] = {"see": "all", "history": "own", "live": False}
-# A login with no phone of its own (a wall display, a kitchen tablet) is a family screen: it sees
-# everything by default, like an admin would, but can't change anything. An admin can still limit it.
-DISPLAY = FULL
+DISPLAY = NEW_LOGIN
 
 
 def clean(perms: dict[str, Any] | None) -> dict[str, Any]:
@@ -49,15 +46,6 @@ def clean(perms: dict[str, Any] | None) -> dict[str, Any]:
     return p
 
 
-async def async_grandfather(fl: FamilyLocator) -> None:
-    """First start with permissions: every existing non-admin login keeps full access."""
-    access: dict[str, Any] = fl.data.setdefault("access", {})
-    for user in await fl.hass.auth.async_get_users():
-        if user.system_generated or not user.is_active or user.is_admin:
-            continue
-        access.setdefault(user.id, dict(FULL))
-
-
 def has_phone(fl: FamilyLocator, user: User) -> bool:
     """True if this login belongs to a person with at least one tracker (a phone)."""
     for st in fl.hass.states.async_all("person"):
@@ -67,7 +55,9 @@ def has_phone(fl: FamilyLocator, user: User) -> bool:
 
 
 def perms_for(fl: FamilyLocator, user: User | None) -> dict[str, Any]:
-    if user is None or user.is_admin:
+    if user is None:
+        return {"see": [], "history": "none", "live": False}
+    if user.is_admin:
         return dict(FULL)
     stored = fl.data.get("access", {}).get(user.id)
     if stored is None:

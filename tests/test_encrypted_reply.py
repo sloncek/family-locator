@@ -15,6 +15,7 @@ from custom_components.family_locator.crypto import decrypt_payload, encrypt_pay
 
 
 async def _setup(hass: HomeAssistant):
+    await hass.config.async_update(external_url="https://family.example.com")
     assert await async_setup_component(hass, "http", {})
     entry = MockConfigEntry(domain=DOMAIN, data={})
     entry.add_to_hass(hass)
@@ -26,9 +27,20 @@ async def _setup(hass: HomeAssistant):
     return fl
 
 
+class _Content:
+    def __init__(self, body):
+        self.body = body
+
+    async def iter_chunked(self, size):
+        raw = json.dumps(self.body).encode()
+        for start in range(0, len(raw), size):
+            yield raw[start:start + size]
+
+
 class _Req:
     def __init__(self, body):
         self._body = body
+        self.content = _Content(body)
 
     headers = {"User-Agent": "OwnTracks/1 CFNetwork Darwin"}
 
@@ -36,13 +48,16 @@ class _Req:
         return self._body
 
 
-async def test_encrypted_reply_is_a_single_object_with_friends_inside(hass):
+async def test_encrypted_reply_is_a_single_object_with_friends_inside(hass, hass_admin_user):
     fl = await _setup(hass)
     ann = await fl.async_add_member("EncAnn")
     bo = await fl.async_add_member("EncBo")
     now = int(time.time())
     await fl._add_point(bo["id"], {"lat": 41.0, "lon": -82.0, "tst": now})
 
+    hass.states.async_set("person.encann", "home", {"user_id": hass_admin_user.id})
+    ann["person"] = "person.encann"
+    await fl.async_create_invite(ann["id"])
     key = fl.members[ann["id"]]["enc_key"]
     loc = [{"_type": "location", "lat": 41.1, "lon": -82.1, "tst": now}]
     body = [{"_type": "encrypted", "data": encrypt_payload(key, json.dumps(loc))}]
@@ -56,7 +71,7 @@ async def test_encrypted_reply_is_a_single_object_with_friends_inside(hass):
     assert all(m.get("tid") for m in inner)
 
 
-async def test_unencrypted_reply_stays_a_list(hass):
+async def test_unencrypted_request_is_rejected(hass):
     fl = await _setup(hass)
     ann = await fl.async_add_member("EncAnn")
     bo = await fl.async_add_member("EncBo")
@@ -66,4 +81,6 @@ async def test_unencrypted_reply_stays_a_list(hass):
     resp = await fl._handle_location_hook(hass, ann["webhook_id"], _Req(body))
     reply = json.loads(resp.text)
     assert isinstance(reply, list)
-    assert {m["_type"] for m in reply} >= {"card", "location"}
+    assert resp.status in (400, 403)
+    assert reply == []
+    assert not ann["connected"]

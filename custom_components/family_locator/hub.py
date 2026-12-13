@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import html
 import json
 import logging
@@ -33,11 +34,11 @@ from homeassistant.helpers.network import NoURLAvailableError, get_url
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util, slugify
 
-from . import driving
-from .access import async_grandfather
+from . import access, driving
 from .const import (
     BACKFILL_SECONDS,
     CONF_CRASH_CHECK,
+    CONF_EXTERNAL_SERVICES,
     CONF_MOVE_SPEED_MPH,
     CONF_RETENTION_DAYS,
     CONF_SPEEDING_MPH,
@@ -79,6 +80,8 @@ from .db import PointDB
 from .findmy_service import FindMyService
 from .i18n import from_accept_language
 from .page import render_page
+from .validation import valid_point
+from .http_security import SETUP_HEADERS, read_json_limited
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -108,6 +111,8 @@ class FamilyLocator:
         self.data: dict[str, Any] = {"members": {}, "invites": {}, "access": {}, "hidden": []}
         self.last: dict[str, dict[str, Any]] = {}
         self._recent: dict[str, deque] = {}
+        self._seen_payloads: dict[str, deque] = {}
+        self._hook_requests: dict[str, deque] = {}
         self._pending: dict[str, list[dict[str, Any]]] = {}
         self.watch_until: dict[str, float] = {}
         self._rechecked: dict[str, float] = {}   # when we last woke the phone's Home Assistant app
@@ -130,6 +135,10 @@ class FamilyLocator:
     @property
     def retention_days(self) -> int:
         return int(self.entry.options.get(CONF_RETENTION_DAYS, DEFAULT_RETENTION_DAYS))
+
+    @property
+    def external_services(self) -> bool:
+        return bool(self.entry.options.get(CONF_EXTERNAL_SERVICES, False))
 
     @property
     def move_mph(self) -> float:
@@ -158,11 +167,10 @@ class FamilyLocator:
                 "members": stored.get("members", {}),
                 "invites": stored.get("invites", {}),
                 "access": stored.get("access", {}),
-                "hidden": stored.get("hidden", []),  # people an admin hid from the map (e.g. an mqtt login)
+                "hidden": stored.get("hidden", []),
+                "fm_links": stored.get("fm_links", {}),
             }
-            if "access" not in stored:
-                # Upgrading from a version without permissions: nobody loses anything they could do before.
-                await async_grandfather(self)
+        await self.hass.async_add_executor_job(self.db.prune, self.retention_days)
         for mid, m in self.members.items():
             self._register_member_hook(mid, m)
             latest = await self.hass.async_add_executor_job(self.db.latest, mid)
@@ -179,6 +187,7 @@ class FamilyLocator:
                 self.data["invites"].pop(token)
         self.findmy = FindMyService(self)
         self.findmy.load()
+        await self.findmy.async_cleanup_startup()
         self._listen_sources()
         await self._save()
 
@@ -230,6 +239,7 @@ class FamilyLocator:
         if self.safety:
             self.safety.tick(now)
         if self.findmy:
+            await self.findmy.async_cleanup(now)
             self.findmy.tick(now)
         for mid, m in self.members.items():
             self._maybe_recheck(mid, m, now)
@@ -332,6 +342,8 @@ class FamilyLocator:
     @callback
     def _maybe_drive_home(self, mid: str, now: float) -> None:
         """Keep a by-road distance and time home for anyone who isn't home."""
+        if not self.external_services:
+            return
         p = self.last.get(mid)
         home = self.hass.states.get("zone.home")
         if not p or home is None or mid in self._driving_q:
@@ -394,7 +406,7 @@ class FamilyLocator:
                 return await cloud.async_get_or_create_cloudhook(self.hass, webhook_id)
         except Exception:  # noqa: BLE001
             _LOGGER.debug("Cloudhook not available, using external URL", exc_info=True)
-        base = get_url(self.hass, allow_internal=False, allow_ip=False, prefer_external=True)
+        base = get_url(self.hass, allow_internal=False, allow_ip=False, require_ssl=True, prefer_external=True)
         return f"{base}{webhook.async_generate_path(webhook_id)}"
 
     async def _delete_cloudhook(self, webhook_id: str) -> None:
@@ -539,6 +551,8 @@ class FamilyLocator:
             "platform": None,
             "connected": False,
             "device_status": None,
+            "enc_key": new_key(),
+            "enc_on": False,
         }
         self.members[mid] = m
         self._recent[mid] = deque(maxlen=200)
@@ -559,7 +573,7 @@ class FamilyLocator:
         return m
 
     async def async_remove_member(self, mid: str, delete_history: bool = True) -> None:
-        if self.findmy and self.members.get(mid, {}).get("findmy"):
+        if self.findmy:
             await self.findmy.async_stop(mid)
         m = self.members.pop(mid)
         webhook.async_unregister(self.hass, m["webhook_id"])
@@ -583,17 +597,10 @@ class FamilyLocator:
         for token, inv in list(self.data["invites"].items()):
             if inv["member"] == mid:
                 await self._drop_invite(token)
-        if m.get("connected"):
-            # New phone / reinstall: issue a fresh secret so the old one stops working.
-            webhook.async_unregister(self.hass, m["webhook_id"])
-            await self._delete_cloudhook(m["webhook_id"])
-            m["webhook_id"] = secrets.token_hex(24)
-            m["connected"] = False
-            self._register_member_hook(mid, m)
-        # A fresh end-to-end key with every link. It travels only in the link's #fragment, which
-        # browsers never send to a server, so no relay (Nabu Casa, Cloudflare) ever sees it.
-        m["enc_key"] = new_key()
-        m["enc_on"] = False
+        # Rotate even if a setup link was opened but the phone never connected.
+        await self._rotate_phone(mid)
+        # The setup-page request omits the key fragment; the administrator API response
+        # still contains it and must travel over a trusted connection (see SECURITY.md).
         token = secrets.token_urlsafe(18)
         inv = {"member": mid, "created": int(time.time()), "expires": int(time.time() + hours * 3600), "used": False}
         if findmy_backup and self.findmy:
@@ -605,14 +612,28 @@ class FamilyLocator:
         url = await self.async_public_url(_invite_hook_id(token))
         return {"token": token, "url": f"{url}#k={m['enc_key']}", "expires": inv["expires"], "member": mid}
 
+    async def _rotate_phone(self, mid: str) -> None:
+        m = self.members[mid]
+        webhook.async_unregister(self.hass, m["webhook_id"])
+        await self._delete_cloudhook(m["webhook_id"])
+        m.update(webhook_id=secrets.token_hex(24), enc_key=new_key(), enc_on=False, connected=False)
+        self._pending.pop(mid, None)
+        self._hook_requests.pop(mid, None)
+        self._seen_payloads.pop(mid, None)
+        self._register_member_hook(mid, m)
+
     async def async_revoke_invites(self, mid: str) -> None:
+        if any(inv["member"] == mid for inv in self.data["invites"].values()):
+            await self._rotate_phone(mid)
         for token, inv in list(self.data["invites"].items()):
             if inv["member"] == mid:
                 await self._drop_invite(token)
         await self._save()
 
     async def _drop_invite(self, token: str) -> None:
-        self.data["invites"].pop(token, None)
+        inv = self.data["invites"].pop(token, None)
+        if inv and inv.get("fm") and self.findmy:
+            await self.findmy._drop(inv["fm"])
         hook = _invite_hook_id(token)
         webhook.async_unregister(self.hass, hook)
         await self._delete_cloudhook(hook)
@@ -638,7 +659,7 @@ class FamilyLocator:
         ua = request.headers.get("User-Agent", "")
         lang = from_accept_language(request.headers.get("Accept-Language"))
         if not inv or inv["expires"] <= time.time() or inv.get("used") or inv["member"] not in self.members:
-            return web.Response(text=render_page(None, None, ua, lang=lang), content_type="text/html")
+            return web.Response(text=render_page(None, None, ua, lang=lang), content_type="text/html", headers=SETUP_HEADERS)
         m = self.members[inv["member"]]
         url = await self.async_public_url(m["webhook_id"])
         cfg = self.owntracks_config(m, url)
@@ -649,7 +670,7 @@ class FamilyLocator:
         fm_url = None
         if inv.get("fm") and self.findmy and inv["fm"] in self.findmy.links:
             fm_url = await self.findmy.async_link_url(inv["fm"])
-        return web.Response(text=render_page(m, link, ua, cfg, lang, fm_url), content_type="text/html")
+        return web.Response(text=render_page(m, link, ua, cfg, lang, fm_url), content_type="text/html", headers=SETUP_HEADERS)
 
     def _waypoints(self) -> list[dict[str, Any]]:
         out = []
@@ -696,31 +717,60 @@ class FamilyLocator:
         if mid is None:
             return web.json_response([])
         m = self.members[mid]
+        if not m.get("connected") and not any(
+            inv["member"] == mid and not inv.get("used") and inv["expires"] > time.time()
+            for inv in self.data["invites"].values()
+        ):
+            return web.json_response([], status=403)
+        recent = self._hook_requests.setdefault(mid, deque())
+        now = time.time()
+        while recent and recent[0] < now - 60:
+            recent.popleft()
+        if len(recent) >= 120:
+            return web.json_response([], status=429)
+        recent.append(now)
+        if (getattr(request, "content_length", None) or 0) > 262144:
+            return web.json_response([], status=413)
         try:
-            body = await request.json()
-        except ValueError:
-            return web.json_response([])
-        msgs = body if isinstance(body, list) else [body]
+            body = await read_json_limited(request, 262144)
+        except web.HTTPRequestEntityTooLarge:
+            return web.json_response([], status=413)
+        except (ValueError, UnicodeDecodeError, RecursionError):
+            return web.json_response([], status=400)
+        # A secret URL is a bearer credential, not proof of possession of the encryption key.
+        # Fail the entire request before consuming invites or pending commands.
         key = m.get("enc_key")
+        if not key:
+            return web.json_response([], status=403)
+        msgs = body if isinstance(body, list) else [body]
+        if not msgs or len(msgs) > 1000:
+            return web.json_response([], status=400)
         clear: list[Any] = []
-        for msg in msgs:
-            if isinstance(msg, dict) and msg.get("_type") == "encrypted":
-                if not key:
-                    continue
-                try:
-                    inner = json.loads(decrypt_payload(key, msg.get("data", "")))
-                except Exception:  # noqa: BLE001 - wrong key or tampered message
-                    _LOGGER.warning("Family Locator: couldn't decrypt a message for %s (wrong key?)", mid)
-                    continue
-                if not m.get("enc_on"):
-                    m["enc_on"] = True
-                    await self._save()
+        seen = self._seen_payloads.setdefault(mid, deque(maxlen=2048))
+        fingerprints = []
+        try:
+            for msg in msgs:
+                if not isinstance(msg, dict) or msg.get("_type") != "encrypted":
+                    raise ValueError("Encryption required")
+                data = msg.get("data")
+                if not isinstance(data, str) or len(data) > 350_000:
+                    raise ValueError("Invalid envelope")
+                fingerprint = hashlib.sha256(data.encode()).digest()
+                if fingerprint in seen or fingerprint in fingerprints:
+                    return web.json_response([], status=409)
+                inner = json.loads(decrypt_payload(key, data))
+                fingerprints.append(fingerprint)
                 clear.extend(inner if isinstance(inner, list) else [inner])
-            elif m.get("enc_on"):
-                # This phone encrypts. Refuse anything unencrypted in its name.
-                _LOGGER.warning("Family Locator: ignored an unencrypted message for %s", mid)
-            else:
-                clear.append(msg)
+                if len(clear) > 1000:
+                    raise ValueError("Too many messages")
+        except Exception:  # noqa: BLE001 - malformed/unauthenticated payloads have no side effects
+            return web.json_response([], status=400)
+        if not clear or any(not isinstance(msg, dict) or msg.get("_type") not in ("location", "transition", "status") for msg in clear):
+            return web.json_response([], status=400)
+        if any(msg.get("_type") in ("location", "transition") and not valid_point(msg, self.retention_days) for msg in clear):
+            return web.json_response([], status=400)
+        seen.extend(fingerprints)
+        m["enc_on"] = True
         msgs = clear
         ua = request.headers.get("User-Agent", "")
         if not m.get("platform"):
@@ -750,12 +800,22 @@ class FamilyLocator:
             for token, inv in list(self.data["invites"].items()):
                 if inv["member"] == mid:
                     inv["used"] = True
+                    inv.pop("fm", None)
                     await self._drop_invite(token)
             changed = True
         if changed:
             await self._save()
             async_dispatcher_send(self.hass, SIGNAL_MEMBER_UPDATED.format(mid))
-        out = self._reply(mid)
+        visible: set[str] = set()
+        user_ids = {st.attributes.get("user_id") for entity in access.member_keys(self, mid)
+                    if entity.startswith("person.") and (st := self.hass.states.get(entity))}
+        user_ids.discard(None)
+        # An unlinked or ambiguously linked phone receives no other people's positions.
+        if len(user_ids) == 1:
+            user = await self.hass.auth.async_get_user(next(iter(user_ids)))
+            if user and user.is_active:
+                visible = {other for other in self.members if access.can_see(self, user, other)}
+        out = self._reply(mid, visible)
         if out and key and m.get("enc_on"):
             # OwnTracks (iOS and the Recorder) expect ONE {"_type":"encrypted"} object here, not a list holding it.
             return web.json_response({"_type": "encrypted", "data": encrypt_payload(key, json.dumps(out, separators=(",", ":")))})
@@ -763,8 +823,10 @@ class FamilyLocator:
 
     async def _add_point(self, mid: str, msg: dict[str, Any]) -> bool:
         now = int(time.time())
+        if not valid_point(msg, self.retention_days):
+            return False
         try:
-            tst = int(msg.get("tst") or now)
+            tst = int(msg["tst"])
             p = {
                 "tst": tst,
                 "lat": float(msg["lat"]), "lon": float(msg["lon"]),
@@ -939,11 +1001,11 @@ class FamilyLocator:
         if not any(c.get("action") == "reportLocation" for c in q):
             q.append({"_type": "cmd", "action": "reportLocation"})
 
-    def _reply(self, mid: str) -> list[dict[str, Any]]:
+    def _reply(self, mid: str, visible: set[str] | None = None) -> list[dict[str, Any]]:
         out = self._pending.pop(mid, [])
         # Share everyone else's latest position so the OwnTracks map shows the family too.
         for other, om in self.members.items():
-            if other == mid or other not in self.last:
+            if other == mid or other not in self.last or other not in (visible or set()):
                 continue
             lp = self.last[other]
             topic = f"owntracks/{other}/phone"

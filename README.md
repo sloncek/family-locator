@@ -1,3 +1,5 @@
+> **Hardened fork, 0.7.0:** privacy defaults and phone sharing have changed. Read the [security review](docs/security-review.md) and [upgrade guide](docs/security-upgrade.md). Public map/location services are opt-in.
+
 # Family Locator for Home Assistant
 
 **A private family locator that runs on your own Home Assistant.** See where everyone is, follow a drive live, look back at trips, get alerts when someone arrives or leaves, and get an "Are you OK?" check after a sudden stop. Your family's locations are end-to-end encrypted and stored only in your home. There's no Family Locator company, account or subscription.

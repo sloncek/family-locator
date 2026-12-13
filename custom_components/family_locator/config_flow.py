@@ -12,6 +12,7 @@ from homeassistant.helpers.network import NoURLAvailableError, get_url
 
 from .const import (
     CONF_CRASH_CHECK,
+    CONF_EXTERNAL_SERVICES,
     CONF_MOVE_SPEED_MPH,
     CONF_RETENTION_DAYS,
     CONF_SPEEDING_MPH,
@@ -72,6 +73,7 @@ class FamilyLocatorOptions(OptionsFlow):
         return self.async_show_form(
             step_id="init",
             data_schema=vol.Schema({
+                vol.Required(CONF_EXTERNAL_SERVICES, default=o.get(CONF_EXTERNAL_SERVICES, False)): bool,
                 vol.Required(CONF_RETENTION_DAYS, default=o.get(CONF_RETENTION_DAYS, DEFAULT_RETENTION_DAYS)):
                     vol.All(vol.Coerce(int), vol.Range(min=1, max=3650)),
                 vol.Required(CONF_MOVE_SPEED_MPH, default=o.get(CONF_MOVE_SPEED_MPH, DEFAULT_MOVE_SPEED_MPH)):

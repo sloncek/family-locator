@@ -30,7 +30,9 @@ class PointDB:
     def _db(self) -> sqlite3.Connection:
         if self._conn is None:
             os.makedirs(os.path.dirname(self._path), exist_ok=True)
+            os.chmod(os.path.dirname(self._path), 0o700)
             conn = sqlite3.connect(self._path, check_same_thread=False)
+            os.chmod(self._path, 0o600)
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute(
                 """CREATE TABLE IF NOT EXISTS points (
@@ -103,7 +105,8 @@ class PointDB:
     def prune(self, days: int) -> int:
         cutoff = int(time.time()) - days * 86400
         with self._lock:
-            cur = self._db().execute("DELETE FROM points WHERE tst<?", (cutoff,))
+            cur = self._db().execute("DELETE FROM points WHERE tst<? OR tst>? OR lat NOT BETWEEN -90 AND 90 OR lon NOT BETWEEN -180 AND 180",
+                (cutoff, int(time.time()) + 300),)
             self._db().commit()
             return cur.rowcount
 

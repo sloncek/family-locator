@@ -9,6 +9,8 @@ DB_FILE = "points.db"
 SIGNAL_MEMBER_UPDATED = "family_locator_member_updated_{}"
 SIGNAL_MEMBER_ADDED = "family_locator_member_added"
 
+CONF_EXTERNAL_SERVICES = "external_location_services"
+
 CONF_RETENTION_DAYS = "retention_days"
 CONF_MOVE_SPEED_MPH = "move_speed_mph"
 CONF_CRASH_CHECK = "crash_check"

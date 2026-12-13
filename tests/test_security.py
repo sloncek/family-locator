@@ -1,0 +1,310 @@
+"""Security regression tests against real Home Assistant integration objects."""
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+
+import pytest
+from homeassistant.core import Context, Event
+from homeassistant.helpers.network import NoURLAvailableError
+
+from custom_components.family_locator import access
+from custom_components.family_locator.crypto import decrypt_payload, encrypt_payload, new_key
+from custom_components.family_locator.const import DOMAIN, STORAGE_KEY, CONF_EXTERNAL_SERVICES
+from custom_components.family_locator.safety import ACTION_OK, ACTION_ACK
+from custom_components.family_locator.validation import valid_point
+from tests.test_encrypted_reply import _setup, _Req
+from tests.test_findmy import apple, _sign_up, APPLE_PW, Req
+from custom_components.family_locator import findmy as fm
+from custom_components.family_locator.findmy_service import PENDING_SECONDS
+
+
+def location(**changes):
+    return {"_type": "location", "lat": 46.05, "lon": 14.5, "tst": int(time.time()), **changes}
+
+
+def envelope(key, body):
+    return {"_type": "encrypted", "data": encrypt_payload(key, json.dumps(body))}
+
+
+async def phone(hass):
+    fl = await _setup(hass)
+    for mid in ("secure", "other"):
+        await hass.async_add_executor_job(fl.db.delete_member, mid)
+    m = await fl.async_add_member("Secure")
+    inv = await fl.async_create_invite(m["id"])
+    return fl, m, inv
+
+
+@pytest.mark.parametrize("body", [[], {}, None, [17], [{"_type": "location", "lat": 46, "lon": 14}], [{"_type": "encrypted", "data": "invalid"}]])
+async def test_bad_first_request_has_no_side_effects(hass, body):
+    fl, m, inv = await phone(hass)
+    fl._pending[m["id"]] = [{"_type": "cmd", "action": "reportLocation"}]
+    r = await fl._handle_location_hook(hass, m["webhook_id"], _Req(body))
+    assert r.status == 400
+    assert json.loads(r.text) == []
+    assert not m["connected"] and not m["enc_on"]
+    assert inv["token"] in fl.data["invites"]
+    assert fl._pending[m["id"]]
+    assert m["id"] not in fl.last
+
+
+async def test_real_webhook_requires_encryption(hass, hass_client):
+    fl, m, inv = await phone(hass)
+    client = await hass_client()
+    r = await client.post('/api/webhook/' + m['webhook_id'], json=[])
+    assert r.status == 400
+    assert inv['token'] in fl.data['invites']
+    r = await client.post('/api/webhook/' + m['webhook_id'], json=envelope(m['enc_key'], location()))
+    assert r.status == 200 and m['connected']
+    assert inv['token'] not in fl.data['invites']
+
+
+async def test_wrong_key_and_mixed_batches_are_atomic(hass):
+    fl, m, inv = await phone(hass)
+    for body in (envelope(new_key(), location()), [envelope(m['enc_key'], location()), location()]):
+        r = await fl._handle_location_hook(hass, m['webhook_id'], _Req(body))
+        assert r.status == 400
+        assert not m['connected'] and m['id'] not in fl.last
+        assert inv['token'] in fl.data['invites']
+
+
+async def test_replay_does_not_consume_new_commands(hass):
+    fl, m, inv = await phone(hass)
+    body = envelope(m['enc_key'], location())
+    assert (await fl._handle_location_hook(hass, m['webhook_id'], _Req(body))).status == 200
+    fl._pending[m['id']] = [{'_type': 'cmd', 'action': 'reportLocation'}]
+    r = await fl._handle_location_hook(hass, m['webhook_id'], _Req(body))
+    assert r.status == 409 and fl._pending[m['id']]
+
+
+async def test_plaintext_is_rejected_after_connecting(hass):
+    fl, m, _ = await phone(hass)
+    await fl._handle_location_hook(hass, m['webhook_id'], _Req(envelope(m['enc_key'], location())))
+    fl._pending[m['id']] = [{'_type': 'cmd', 'action': 'reportLocation'}]
+    r = await fl._handle_location_hook(hass, m['webhook_id'], _Req(location(tst=int(time.time()) + 1)))
+    assert r.status == 400 and fl._pending[m['id']]
+
+
+async def test_expired_invite_and_copied_credentials_cannot_connect(hass):
+    fl, m, inv = await phone(hass)
+    fl.data['invites'][inv['token']]['expires'] = time.time() - 1
+    r = await fl._handle_location_hook(hass, m['webhook_id'], _Req(envelope(m['enc_key'], location())))
+    assert r.status == 403 and not m['connected']
+
+
+async def test_reinvite_and_revoke_rotate_even_unconnected_phones(hass):
+    fl, m, inv = await phone(hass)
+    old_hook, old_key = m['webhook_id'], m['enc_key']
+    inv = await fl.async_create_invite(m['id'])
+    assert old_hook != m['webhook_id'] and old_key != m['enc_key']
+    old_hook, old_key = m['webhook_id'], m['enc_key']
+    await fl.async_revoke_invites(m['id'])
+    assert old_hook != m['webhook_id'] and old_key != m['enc_key']
+    assert inv['token'] not in fl.data['invites']
+
+
+async def test_phone_reply_uses_current_login_permissions(hass, hass_admin_user):
+    fl, m, _ = await phone(hass)
+    await fl.async_add_member('Other')
+    await fl._add_point('other', location())
+    fl._pending[m['id']] = [{'_type': 'cmd', 'action': 'reportLocation'}]
+    r = await fl._handle_location_hook(hass, m['webhook_id'], _Req(envelope(m['enc_key'], location())))
+    assert all(v['_type'] != 'location' for v in json.loads(decrypt_payload(m['enc_key'], json.loads(r.text)['data'])))
+    user = await hass.auth.async_create_user('Secure', group_ids=['system-users'])
+    hass.states.async_set('person.secure', 'home', {'user_id': user.id})
+    m['person'] = 'person.secure'
+    fl.data['access'][user.id] = {'see': ['device_tracker.family_locator_other'], 'history': 'none', 'live': False}
+    r = await fl._handle_location_hook(hass, m['webhook_id'], _Req(envelope(m['enc_key'], {'_type': 'status'})))
+    decoded = json.loads(decrypt_payload(m['enc_key'], json.loads(r.text)['data']))
+    assert any(v['_type'] == 'location' for v in decoded)
+    fl.data['access'][user.id]['see'] = []
+    r = await fl._handle_location_hook(hass, m['webhook_id'], _Req(envelope(m['enc_key'], {'_type': 'status'})))
+    reply = json.loads(r.text)
+    decoded = json.loads(decrypt_payload(m['enc_key'], reply['data'])) if isinstance(reply, dict) else reply
+    assert all(v['_type'] not in ('location', 'card') for v in decoded)
+
+
+@pytest.mark.parametrize('changes', [
+    {'lat': 91}, {'lon': -181}, {'lat': float('nan')}, {'lon': float('inf')},
+    {'tst': int(time.time()) + 3600}, {'tst': 0}, {'lat': True}, {'vel': -1},
+    {'acc': float('inf')}, {'batt': 101}, {'conn': {}}, {'tst': 'bad'},
+])
+async def test_invalid_points_never_reach_storage(hass, changes):
+    fl, m, _ = await phone(hass)
+    assert not await fl._add_point(m['id'], location(**changes))
+    assert m['id'] not in fl.last
+    r = await fl._handle_location_hook(hass, m['webhook_id'], _Req(envelope(m['enc_key'], location(**changes))))
+    assert r.status == 400 and not m['connected']
+
+
+def test_valid_offline_history_is_supported():
+    assert valid_point(location(tst=int(time.time()) - 86400), 90)
+    assert not valid_point(location(tst=int(time.time()) - 86400 * 91), 90)
+
+
+async def test_setup_headers_and_key_not_embedded_in_html(hass):
+    fl, m, inv = await phone(hass)
+    r = await fl._handle_invite_hook(hass, 'fljoin_' + inv['token'], Req('GET'))
+    assert r.headers['Cache-Control'] == 'no-store'
+    assert r.headers['Referrer-Policy'] == 'no-referrer'
+    assert r.headers['X-Frame-Options'] == 'DENY'
+    assert m['enc_key'] not in r.text
+    assert 'id="go" href=' not in r.text
+
+
+async def test_https_is_required_when_generating_urls(hass):
+    fl = await _setup(hass)
+    await hass.config.async_update(external_url='http://family.example.com')
+    with pytest.raises(NoURLAvailableError):
+        await fl.async_public_url('test')
+
+
+async def test_resource_limits_preserve_pending_commands(hass):
+    fl, m, _ = await phone(hass)
+    req = _Req(envelope(m['enc_key'], location()))
+    req.content_length = 300_000
+    assert (await fl._handle_location_hook(hass, m['webhook_id'], req)).status == 413
+    req.content_length = 100
+    fl._hook_requests[m['id']].extend([time.time()] * 120)
+    assert (await fl._handle_location_hook(hass, m['webhook_id'], req)).status == 429
+    assert not m['connected']
+
+
+async def test_external_routing_is_opt_in(hass):
+    fl = await _setup(hass)
+    m = await fl.async_add_member('Secure')
+    fl.last[m['id']] = location()
+    hass.states.async_set('zone.home', '0', {'latitude': 45, 'longitude': 13, 'radius': 100})
+    assert not fl.external_services
+    fl._maybe_drive_home(m['id'], time.time())
+    assert not fl._driving_q
+    hass.config_entries.async_update_entry(fl.entry, options={CONF_EXTERNAL_SERVICES: True})
+    assert fl.external_services
+    await hass.async_block_till_done()
+
+
+async def test_missing_user_never_gets_admin_permissions(hass):
+    fl = await _setup(hass)
+    assert access.perms_for(fl, None) == {'see': [], 'history': 'none', 'live': False}
+
+
+async def test_forged_and_stale_crash_actions_cannot_suppress_alerts(hass):
+    fl = await _setup(hass)
+    m = await fl.async_add_member('Secure')
+    fl.safety.cases[m['id']] = {'stage': 'asked', 'action_token': 'current', 'test': True}
+    for suffix in ('secure', 'secure:old'):
+        fl.safety._on_action(Event('mobile_app_notification_action', {'action': ACTION_OK + suffix}))
+        assert fl.safety.cases[m['id']]['stage'] == 'asked'
+    fl.safety._on_action(Event('mobile_app_notification_action', {'action': ACTION_ACK + 'unknown:old'}))
+    fl.safety._on_action(Event('mobile_app_notification_action', {'action': ACTION_OK + 'secure:current'}))
+    assert fl.safety.cases[m['id']]['stage'] == 'done'
+
+
+async def test_apple_pending_files_deleted_on_expiry_and_stop(hass, apple):
+    fl = await _setup(hass)
+    await fl.async_add_member('Secure')
+    link, post, _ = await _sign_up(fl, 'secure')
+    await post(step='signin', apple_id='a@icloud.com', password=APPLE_PW)
+    pend = fl.findmy._pending[link['token']]
+    folder = Path(pend['folder'])
+    (folder / 'session').write_text('sensitive session')
+    pend['t'] = time.time() - PENDING_SECONDS - 1
+    assert (await post(step='pick', device='dev-iphone'))['state'] == 'signin'
+    assert not folder.exists()
+    await post(step='signin', apple_id='a@icloud.com', password=APPLE_PW)
+    folder = Path(fl.findmy._pending[link['token']]['folder'])
+    await fl.findmy.async_stop('secure')
+    assert not folder.exists() and not fl.findmy._pending
+
+
+async def test_apple_failed_login_and_orphans_are_cleaned(hass, apple, monkeypatch):
+    fl = await _setup(hass)
+    await fl.async_add_member('Secure')
+    link, post, _ = await _sign_up(fl, 'secure')
+    def fail(apple_id, password, folder):
+        (Path(folder) / 'session').write_text('partial session')
+        raise fm.SignInFailed('Wrong password')
+    monkeypatch.setattr(fm, 'sign_in', fail)
+    await post(step='signin', apple_id='a@icloud.com', password='wrong')
+    assert not (Path(fl.findmy.base) / ('pending_' + link['token'])).exists()
+    orphan = Path(fm.folder_for(fl.findmy.base, 'pending_legacy'))
+    (orphan / 'session').write_text('session')
+    await fl.findmy.async_cleanup_startup()
+    assert not orphan.exists()
+
+
+async def test_findmy_links_survive_restart(hass, hass_storage):
+    fl, m, _ = await phone(hass)
+    link = await fl.findmy.async_create_link(m['id'], 'backup')
+    await hass.config_entries.async_unload(fl.entry.entry_id)
+    assert await hass.config_entries.async_setup(fl.entry.entry_id)
+    restored = hass.data[DOMAIN]
+    assert link['token'] in restored.findmy.links
+
+
+async def test_database_permissions_and_invalid_legacy_pruning(hass):
+    fl = await _setup(hass)
+    p = location(tst=int(time.time()) + 365 * 86400)
+    p.update(received=int(time.time()), backfilled=0)
+    await hass.async_add_executor_job(fl.db.add, 'legacy', p)
+    assert await hass.async_add_executor_job(fl.db.prune, 90) == 1
+    path = Path(fl.db._path)
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert path.parent.stat().st_mode & 0o777 == 0o700
+
+
+async def test_chunked_request_cannot_bypass_size_limit(hass, hass_client):
+    fl, m, inv = await phone(hass)
+    client = await hass_client()
+    async def chunks():
+        for _ in range(20):
+            yield b' ' * 16384
+    r = await client.post('/api/webhook/' + m['webhook_id'], data=chunks(), headers={'Content-Type': 'application/json'})
+    assert r.status == 413 and not m['connected']
+    assert inv['token'] in fl.data['invites']
+
+
+async def test_valid_offline_encrypted_batch_is_accepted(hass):
+    fl, m, _ = await phone(hass)
+    points = [location(tst=int(time.time()) - 86400), location()]
+    r = await fl._handle_location_hook(hass, m['webhook_id'], _Req(envelope(m['enc_key'], points)))
+    assert r.status == 200 and m['connected']
+    rows = await hass.async_add_executor_job(fl.db.track, m['id'], 0, int(time.time()) + 300)
+    assert len(rows) == 2
+
+
+async def test_apple_resend_and_simultaneous_steps_are_limited(hass, apple):
+    fl = await _setup(hass)
+    await fl.async_add_member('Secure')
+    link, post, _ = await _sign_up(fl, 'secure')
+    await post(step='signin', apple_id='a@icloud.com', password=APPLE_PW)
+    r = await fl.findmy._handle(hass, 'flfm_' + link['token'], Req('POST', {'step': 'resend'}))
+    assert r.status == 429
+    fl.findmy._signing.add(link['token'])
+    r = await fl.findmy._handle(hass, 'flfm_' + link['token'], Req('POST', {'step': 'code', 'code': '123456'}))
+    assert r.status == 429
+    fl.findmy._signing.clear()
+
+
+async def test_stop_during_apple_signin_does_not_restore_pending_session(hass, apple, monkeypatch):
+    import asyncio
+    import threading
+    fl = await _setup(hass)
+    await fl.async_add_member('Secure')
+    link, post, _ = await _sign_up(fl, 'secure')
+    entered, finish = threading.Event(), threading.Event()
+    original = fm.sign_in
+    def slow(*args):
+        entered.set()
+        assert finish.wait(5)
+        return original(*args)
+    monkeypatch.setattr(fm, 'sign_in', slow)
+    task = asyncio.create_task(post(step='signin', apple_id='a@icloud.com', password=APPLE_PW))
+    assert await hass.async_add_executor_job(entered.wait, 5)
+    await fl.findmy.async_stop('secure')
+    finish.set()
+    result = await task
+    assert result['state'] == 'error' and not fl.findmy._pending
+    assert not (Path(fl.findmy.base) / ('pending_' + link['token'])).exists()
