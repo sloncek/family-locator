@@ -141,14 +141,46 @@ async def test_failed_cloudhook_deletion_is_reported_after_revocation_is_persist
     cloud = SimpleNamespace(async_is_logged_in=lambda _hass: True, async_delete_cloudhook=fail_delete)
     monkeypatch.setitem(sys.modules, 'homeassistant.components.cloud', cloud)
     monkeypatch.setattr('homeassistant.components.cloud', cloud, raising=False)
-    with pytest.raises(OSError, match='cloudhook deletion failed'):
+    with pytest.raises(ExceptionGroup) as caught:
         await fl.async_revoke_invites(member['id'])
 
+    assert len(caught.value.exceptions) == 2
+    assert all(isinstance(err, OSError) and str(err) == "cloudhook deletion failed"
+               for err in caught.value.exceptions)
     assert member['webhook_id'] != old_webhook and member['enc_key'] != old_key
     assert invite['token'] not in fl.data['invites']
     stored = await fl._store.async_load()
     assert invite['token'] not in stored['invites']
     assert stored['members'][member['id']]['webhook_id'] == member['webhook_id']
+
+
+async def test_revocation_attempts_every_cloudhook_after_a_delete_failure(hass, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    fl, member, _ = await phone(hass)
+    invite = await fl.async_create_invite(member["id"], findmy_backup=True)
+    phone_hook = member["webhook_id"]
+    invite_hook = "fljoin_" + invite["token"]
+    findmy_hook = "flfm_" + fl.data["invites"][invite["token"]]["fm"]
+    hooks = {phone_hook, invite_hook, findmy_hook}
+    fl.data["known_cloudhooks"] = list(hooks)
+    await fl.async_save()
+
+    async def delete(_hass, hook):
+        if hook == phone_hook:
+            raise OSError("cloud delete failed")
+        hooks.discard(hook)
+
+    cloud = SimpleNamespace(async_is_logged_in=lambda _hass: True, async_delete_cloudhook=delete)
+    hass.config.components.add("cloud")
+    monkeypatch.setitem(sys.modules, "homeassistant.components.cloud", cloud)
+    monkeypatch.setattr("homeassistant.components.cloud", cloud, raising=False)
+    with pytest.raises(OSError, match="cloud delete failed"):
+        await fl.async_revoke_invites(member["id"])
+    assert hooks == {phone_hook}
+    assert (await fl._store.async_load())["pending_cloudhook_deletions"] == [phone_hook]
+    assert invite["token"] not in fl.data["invites"]
 
 
 async def test_housekeeping_serializes_expired_invite_cleanup_with_reissue(hass, monkeypatch):
@@ -251,6 +283,217 @@ async def test_setup_page_rechecks_invite_after_public_url_lookup(hass, monkeypa
     release.set()
     await page
     assert rendered_members[-1] is None
+
+
+@pytest.mark.parametrize("lookup", ["phone", "findmy"])
+@pytest.mark.parametrize("offline_after_revoke", [False, True])
+@pytest.mark.parametrize("cancel_page", [False, True])
+async def test_setup_lookup_cleans_cloudhook_created_after_revocation(
+    hass, monkeypatch, lookup, offline_after_revoke, cancel_page,
+):
+    import sys
+    from types import SimpleNamespace
+
+    fl, member, _ = await phone(hass)
+    invite = await fl.async_create_invite(member["id"], findmy_backup=True)
+    phone_hook = member["webhook_id"]
+    findmy_hook = "flfm_" + fl.data["invites"][invite["token"]]["fm"]
+    delayed_hook = phone_hook if lookup == "phone" else findmy_hook
+    entered, release = asyncio.Event(), asyncio.Event()
+    hooks = set()
+    state = {"online": True}
+    rendered_members = []
+    original_render = hub_module.render_page
+
+    async def create(_hass, hook):
+        if hook == delayed_hook:
+            entered.set()
+            await release.wait()
+        hooks.add(hook)
+        return "https://example.test/" + hook
+
+    async def delete(_hass, hook):
+        hooks.discard(hook)
+
+    def render(rendered_member, *args, **kwargs):
+        rendered_members.append(rendered_member)
+        return original_render(rendered_member, *args, **kwargs)
+
+    cloud = SimpleNamespace(
+        async_is_logged_in=lambda _hass: state["online"],
+        async_active_subscription=lambda _hass: state["online"],
+        async_get_or_create_cloudhook=create, async_delete_cloudhook=delete,
+    )
+    hass.config.components.add("cloud")
+    monkeypatch.setitem(sys.modules, "homeassistant.components.cloud", cloud)
+    monkeypatch.setattr("homeassistant.components.cloud", cloud, raising=False)
+    monkeypatch.setattr(hub_module, "render_page", render)
+    page = asyncio.create_task(fl._handle_invite_hook(hass, "fljoin_" + invite["token"], Req("GET")))
+    await entered.wait()
+    if cancel_page:
+        page.cancel()
+    await fl.async_revoke_invites(member["id"])
+    if offline_after_revoke:
+        state["online"] = False
+    release.set()
+    try:
+        await page
+    except asyncio.CancelledError:
+        pass
+    assert rendered_members[-1] is None
+    if offline_after_revoke:
+        assert hooks == {delayed_hook}
+        assert set((await fl._store.async_load())["pending_cloudhook_deletions"]) == hooks
+        state["online"] = True
+        await fl.async_housekeeping()
+    assert not hooks
+    assert not fl.data.get("pending_cloudhook_deletions")
+    assert delayed_hook not in fl.data.get("known_cloudhooks", [])
+
+
+async def test_expired_setup_lookup_preserves_active_phone_cloudhook(hass, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    fl, member, invite = await phone(hass)
+    entered, release = asyncio.Event(), asyncio.Event()
+    hooks = set()
+
+    async def create(_hass, hook):
+        entered.set()
+        await release.wait()
+        hooks.add(hook)
+        return "https://example.test/" + hook
+
+    async def delete(_hass, hook):
+        hooks.discard(hook)
+
+    cloud = SimpleNamespace(async_is_logged_in=lambda _hass: True,
+                            async_active_subscription=lambda _hass: True,
+                            async_get_or_create_cloudhook=create, async_delete_cloudhook=delete)
+    hass.config.components.add("cloud")
+    monkeypatch.setitem(sys.modules, "homeassistant.components.cloud", cloud)
+    monkeypatch.setattr("homeassistant.components.cloud", cloud, raising=False)
+    page = asyncio.create_task(fl._handle_invite_hook(hass, "fljoin_" + invite["token"], Req("GET")))
+    await entered.wait()
+    fl.data["invites"][invite["token"]]["expires"] = time.time() - 1
+    release.set()
+    await page
+    assert hooks == {member["webhook_id"]}
+    assert not fl.data.get("pending_cloudhook_deletions")
+
+
+async def test_first_location_succeeds_when_invite_cloudhook_cleanup_is_deferred(
+    hass, hass_client, monkeypatch,
+):
+    import sys
+    from types import SimpleNamespace
+
+    fl, member, invite = await phone(hass)
+    hook = "fljoin_" + invite["token"]
+    fl.data["known_cloudhooks"] = [hook]
+    await fl.async_save()
+    hooks = {hook}
+    online = False
+
+    async def delete(_hass, hook_id):
+        hooks.discard(hook_id)
+
+    cloud = SimpleNamespace(async_is_logged_in=lambda _hass: online, async_delete_cloudhook=delete)
+    hass.config.components.add("cloud")
+    monkeypatch.setitem(sys.modules, "homeassistant.components.cloud", cloud)
+    monkeypatch.setattr("homeassistant.components.cloud", cloud, raising=False)
+    failures = []
+    original_handler = fl._handle_location_locked
+
+    async def observe_handler(*args):
+        try:
+            return await original_handler(*args)
+        except Exception as err:
+            failures.append(err)
+            raise
+
+    monkeypatch.setattr(fl, "_handle_location_locked", observe_handler)
+    client = await hass_client()
+    body = envelope(member["enc_key"], location())
+    response = await client.post("/api/webhook/" + member["webhook_id"], json=body)
+    assert response.status == 200 and not failures and member["connected"] and member["id"] in fl.last
+    assert invite["token"] not in fl.data["invites"]
+    assert (await fl._store.async_load())["pending_cloudhook_deletions"] == [hook]
+    assert (await client.post("/api/webhook/" + member["webhook_id"], json=body)).status == 409
+    online = True
+    await fl.async_housekeeping()
+    assert not hooks and not fl.data.get("pending_cloudhook_deletions")
+
+
+async def test_first_location_propagates_other_cloud_cleanup_failures(hass, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    fl, member, invite = await phone(hass)
+    hook = "fljoin_" + invite["token"]
+    fl.data["known_cloudhooks"] = [hook]
+    await fl.async_save()
+
+    async def fail_delete(_hass, _hook):
+        raise OSError("cloud deletion failed")
+
+    cloud = SimpleNamespace(async_is_logged_in=lambda _hass: True, async_delete_cloudhook=fail_delete)
+    hass.config.components.add("cloud")
+    monkeypatch.setitem(sys.modules, "homeassistant.components.cloud", cloud)
+    monkeypatch.setattr("homeassistant.components.cloud", cloud, raising=False)
+    with pytest.raises(OSError, match="cloud deletion failed"):
+        await fl._handle_location_hook(hass, member["webhook_id"], _Req(envelope(member["enc_key"], location())))
+    assert (await fl._store.async_load())["pending_cloudhook_deletions"] == [hook]
+
+
+async def test_findmy_completion_survives_deferred_cloudhook_cleanup(hass, apple, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    fl, member, _ = await phone(hass)
+    link, post, _ = await _sign_up(fl, member["id"])
+    hook = "flfm_" + link["token"]
+    fl.data["known_cloudhooks"] = [hook]
+    await fl.async_save()
+    cloud = SimpleNamespace(async_is_logged_in=lambda _hass: False)
+    hass.config.components.add("cloud")
+    monkeypatch.setitem(sys.modules, "homeassistant.components.cloud", cloud)
+    monkeypatch.setattr("homeassistant.components.cloud", cloud, raising=False)
+
+    assert (await post(step="signin", apple_id="example@example.invalid", password=APPLE_PW))["state"] == "code"
+    assert (await post(step="code", code="123456"))["state"] == "pick"
+    assert (await post(step="pick", device="dev-iphone"))["state"] == "done"
+    assert member["findmy"]["device"] == "dev-iphone"
+    assert link["token"] not in fl.findmy.links
+    assert (await fl._store.async_load())["pending_cloudhook_deletions"] == [hook]
+
+
+async def test_expired_cloudhooks_are_queued_at_startup(hass, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    fl, member, invite = await phone(hass)
+    link = await fl.findmy.async_create_link(member["id"], "backup")
+    hooks = {"fljoin_" + invite["token"], "flfm_" + link["token"]}
+    fl.data["known_cloudhooks"] = list(hooks)
+    fl.data["invites"][invite["token"]]["expires"] = time.time() - 1
+    fl.findmy.links[link["token"]]["expires"] = time.time() - 1
+    fl.data["invites"]["external-only"] = dict(fl.data["invites"][invite["token"]])
+    fl.findmy.links["external-only"] = dict(fl.findmy.links[link["token"]])
+    await fl.async_save()
+    cloud = SimpleNamespace(async_is_logged_in=lambda _hass: False)
+    hass.config.components.add("cloud")
+    monkeypatch.setitem(sys.modules, "homeassistant.components.cloud", cloud)
+    monkeypatch.setattr("homeassistant.components.cloud", cloud, raising=False)
+
+    await hass.config_entries.async_unload(fl.entry.entry_id)
+    assert await hass.config_entries.async_setup(fl.entry.entry_id)
+    restored = hass.data[DOMAIN]
+    assert set((await restored._store.async_load())["pending_cloudhook_deletions"]) == hooks
+    assert invite["token"] not in restored.data["invites"] and link["token"] not in restored.findmy.links
+    await restored.async_housekeeping()
+    assert set(restored.data["pending_cloudhook_deletions"]) == hooks
 
 
 async def test_https_is_required_when_generating_urls(hass):

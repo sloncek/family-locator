@@ -9,6 +9,7 @@
 - Recheck source eligibility under the member lock and handle absent Nabu Casa cloudhooks.
 - Preserve existing member state on failed adds and retry failed cloudhook cleanup after restart.
 - Retain cleanup requests for known cloudhooks if Home Assistant Cloud becomes unavailable.
+- Clean up cloudhooks created during revoked setup requests and defer unavailable-cloud cleanup without interrupting setup.
 - Test pyicloud 2.7.0 and 2026.11.1 offline and avoid redundant cached-device refreshes.
 - Require encrypted OwnTracks requests from first connection; reject malformed and replayed requests before side effects.
 - Enforce phone reply visibility using the linked HA login; use restrictive defaults for unconfigured logins.

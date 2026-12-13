@@ -79,17 +79,20 @@ class FindMyService:
         return self.fl.data.setdefault("fm_links", {})
 
     # ---------- lifecycle ----------
-    def load(self) -> None:
+    def load(self) -> list[str]:
         now = time.time()
+        expired_hooks = []
         for token, link in list(self.links.items()):
             if link["expires"] > now and not link.get("used") and link["member"] in self.fl.members:
                 self._register(token)
             else:
                 self.links.pop(token)
+                expired_hooks.append(_hook(token))
         for mid, p in self.fl.last.items():
             if p.get("trig") not in ("findmy", "tracker"):
                 self._ot_last[mid] = p["tst"]
                 self._ot_pt[mid] = p
+        return expired_hooks
 
     async def async_cleanup_startup(self) -> None:
         await self.hass.async_add_executor_job(_clean_pending_folders, self.base)
@@ -144,6 +147,7 @@ class FindMyService:
 
     async def _drop(self, token: str) -> None:
         self._unlink(token)
+        self.fl._mark_cloudhook_cleanup(_hook(token))
         await self.fl.async_save()
         await self._discard_pending(token)
         await self.fl._delete_cloudhook(_hook(token))

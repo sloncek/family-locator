@@ -106,10 +106,6 @@ class SourceInUse(Exception):
     """A tracker is already assigned to another member."""
 
 
-class CloudhookCleanupDeferred(Exception):
-    """Cloudhook cleanup must wait for Home Assistant Cloud."""
-
-
 @dataclass
 class MemberAddRollback:
     recent: deque | None = None
@@ -141,6 +137,7 @@ class FamilyLocator:
         self._src_unsub = None
         self._sources: dict[str, str] = {}  # tracker entity -> member, for people not located by OwnTracks
         self._source_versions: dict[str, int] = {}
+        self._cloudhook_deferred: set[str] = set()
         # Driving reports: end time of the last event fired per member and kind (no repeats),
         # this week's totals for the sensors, and who has new points since those were worked out.
         self._ev_last: dict[str, dict[str, int]] = {}
@@ -198,14 +195,18 @@ class FamilyLocator:
             pts = await self.hass.async_add_executor_job(self.db.recent, mid, 900)
             self._recent[mid] = deque(pts, maxlen=200)
         now = time.time()
+        expired_hooks = []
         self._stats_dirty = set(self.members)  # sensors get this week's totals on the first tick
         for token, inv in list(self.data["invites"].items()):
             if inv["expires"] > now and not inv.get("used"):
                 self._register_invite_hook(token)
             else:
                 self.data["invites"].pop(token)
+                expired_hooks.append(_invite_hook_id(token))
         self.findmy = FindMyService(self)
-        self.findmy.load()
+        expired_hooks.extend(self.findmy.load())
+        for hook in expired_hooks:
+            self._mark_cloudhook_cleanup(hook)
         await self.findmy.async_cleanup_startup()
         self._listen_sources()
         await self._save()
@@ -245,8 +246,6 @@ class FamilyLocator:
         for hook in list(self.data.get("pending_cloudhook_deletions", [])):
             try:
                 await self._delete_cloudhook(hook)
-            except CloudhookCleanupDeferred:
-                _LOGGER.debug("Cloudhook cleanup remains pending until Home Assistant Cloud is available")
             except Exception:  # noqa: BLE001 - keep the persisted retry for the next tick
                 _LOGGER.warning("Cloudhook cleanup failed; it will be retried")
         now = time.time()
@@ -454,10 +453,13 @@ class FamilyLocator:
             cloud = cloud_component
         if cloud is None or not cloud.async_is_logged_in(self.hass):
             if webhook_id in self.data.get("known_cloudhooks", []):
+                if webhook_id not in self._cloudhook_deferred:
+                    _LOGGER.warning("Cloudhook cleanup deferred until Home Assistant Cloud is available")
+                    self._cloudhook_deferred.add(webhook_id)
                 await self._queue_cloudhook_cleanup(webhook_id)
-                raise CloudhookCleanupDeferred("Cloudhook cleanup deferred until Home Assistant Cloud is available")
             return
 
+        self._cloudhook_deferred.discard(webhook_id)
         try:
             try:
                 await cloud.async_delete_cloudhook(self.hass, webhook_id)
@@ -489,6 +491,13 @@ class FamilyLocator:
         if webhook_id not in pending:
             pending.append(webhook_id)
             await self._save()
+
+    def _mark_cloudhook_cleanup(self, webhook_id: str) -> None:
+        """Record a known hook alongside the local removal in the next save."""
+        if webhook_id in self.data.get("known_cloudhooks", []):
+            pending = self.data.setdefault("pending_cloudhook_deletions", [])
+            if webhook_id not in pending:
+                pending.append(webhook_id)
 
     # ---------- where each person's location comes from ----------
     # Idea and approach from Family Map by woody4165 (github.com/VicB3C/family-map), a project derived
@@ -700,6 +709,7 @@ class FamilyLocator:
         m = self.members.pop(mid)
         self._source_versions.pop(mid, None)
         webhook.async_unregister(self.hass, m["webhook_id"])
+        self._mark_cloudhook_cleanup(m["webhook_id"])
         for token, inv in list(self.data["invites"].items()):
             if inv["member"] == mid:
                 await self._drop_invite(token)
@@ -834,6 +844,7 @@ class FamilyLocator:
         old_webhook_id = m["webhook_id"]
         webhook.async_unregister(self.hass, old_webhook_id)
         m.update(webhook_id=secrets.token_hex(24), enc_key=new_key(), enc_on=False, connected=False)
+        self._mark_cloudhook_cleanup(old_webhook_id)
         self._pending.pop(mid, None)
         self._hook_requests.pop(mid, None)
         self._seen_payloads.pop(mid, None)
@@ -854,22 +865,42 @@ class FamilyLocator:
         for token, inv in invites:
             self.data["invites"].pop(token, None)
             webhook.async_unregister(self.hass, _invite_hook_id(token))
+            self._mark_cloudhook_cleanup(_invite_hook_id(token))
             if inv.get("fm") and self.findmy:
                 self.findmy._unlink(inv["fm"])
                 findmy_tokens.append(inv["fm"])
+                self._mark_cloudhook_cleanup(f"flfm_{inv['fm']}")
         await self._save()
+        errors: list[Exception] = []
         if invites:
-            await self._rotate_phone_locked(mid)
+            try:
+                await self._rotate_phone_locked(mid)
+            except Exception as err:
+                errors.append(err)
         for token in findmy_tokens:
-            await self.findmy._discard_pending(token)
-            await self._delete_cloudhook(f"flfm_{token}")
+            try:
+                await self.findmy._discard_pending(token)
+            except Exception as err:
+                errors.append(err)
+            try:
+                await self._delete_cloudhook(f"flfm_{token}")
+            except Exception as err:
+                errors.append(err)
         for token, _inv in invites:
-            await self._delete_cloudhook(_invite_hook_id(token))
+            try:
+                await self._delete_cloudhook(_invite_hook_id(token))
+            except Exception as err:
+                errors.append(err)
+        if len(errors) == 1:
+            raise errors[0]
+        if errors:
+            raise ExceptionGroup("Invitation revocation cleanup failed", errors)
 
     async def _drop_invite(self, token: str) -> None:
         inv = self.data["invites"].pop(token, None)
         hook = _invite_hook_id(token)
         webhook.async_unregister(self.hass, hook)
+        self._mark_cloudhook_cleanup(hook)
         await self._save()
         if inv and inv.get("fm") and self.findmy:
             await self.findmy._drop(inv["fm"])
@@ -900,12 +931,44 @@ class FamilyLocator:
         mid = inv["member"]
         m = self.members[mid]
         webhook_id = m["webhook_id"]
-        url = await self.async_public_url(webhook_id)
-        fm_url = None
-        fm_token = inv.get("fm")
-        fm_link = self.findmy.links.get(fm_token) if fm_token and self.findmy else None
-        if fm_link:
-            fm_url = await self.findmy.async_link_url(fm_token)
+        return await lifecycle.async_finish(
+            self._render_invite_page(mid, m, token, inv, webhook_id, ua, lang)
+        )
+
+    async def _render_invite_page(self, mid: str, m: dict[str, Any], token: str,
+                                  inv: dict[str, Any], webhook_id: str, ua: str, lang: str) -> web.Response:
+        fm_token = None
+        fm_link = None
+        try:
+            url = await self.async_public_url(webhook_id)
+            fm_url = None
+            fm_token = inv.get("fm")
+            fm_link = self.findmy.links.get(fm_token) if fm_token and self.findmy else None
+            if fm_link:
+                fm_url = await self.findmy.async_link_url(fm_token)
+        finally:
+            async with lifecycle.member_lock(self, mid):
+                obsolete_hooks = []
+                if (webhook_id in self.data.get("known_cloudhooks", [])
+                        and not any(member.get("webhook_id") == webhook_id for member in self.members.values())):
+                    obsolete_hooks.append(webhook_id)
+                if fm_token and self.findmy:
+                    current_link = self.findmy.links.get(fm_token)
+                    if (f"flfm_{fm_token}" in self.data.get("known_cloudhooks", [])
+                            and (not current_link or current_link.get("used")
+                                 or current_link["expires"] <= time.time()
+                                 or current_link["member"] not in self.members)):
+                        obsolete_hooks.append(f"flfm_{fm_token}")
+                errors = []
+                for hook in obsolete_hooks:
+                    try:
+                        await self._delete_cloudhook(hook)
+                    except Exception as err:
+                        errors.append(err)
+                if len(errors) == 1:
+                    raise errors[0]
+                if errors:
+                    raise ExceptionGroup("Setup page cloudhook cleanup failed", errors)
         if (self.data["invites"].get(token) is not inv or inv.get("used")
                 or inv["expires"] <= time.time() or self.members.get(mid) is not m
                 or m.get("webhook_id") != webhook_id
