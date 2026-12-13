@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.7.0 (hardened fork)
+
+- Require encrypted OwnTracks requests from first connection; reject malformed and replayed requests before side effects.
+- Enforce phone reply visibility using the linked HA login; use restrictive defaults for unconfigured logins.
+- Rotate credentials for all reissued/revoked open invitations and enforce expiration on first connection.
+- Validate coordinates/telemetry/timestamps, bound requests, protect setup pages and database file permissions.
+- Make public maps, geocoding and routing opt-in; remove persistent browser location caches.
+- Clean up abandoned Apple sessions, serialize sign-in steps and restore pending links after restart.
+- Bind crash-notification actions to random per-case tokens. Pin direct runtime dependencies and CI actions.
+- Read [the security review](docs/security-review.md) and [upgrade guide](docs/security-upgrade.md) before upgrading.
+
 ## 0.6.0
 - **iPhones with Find My.** An iPhone can be located through Apple's Find My, either as a **backup for OwnTracks**
   (recommended) or as the person's **only** source. Find My keeps working even if someone closes all their apps.

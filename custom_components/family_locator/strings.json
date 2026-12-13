@@ -19,7 +19,8 @@
           "retention_days": "Keep location history for (days)",
           "move_speed_mph": "Switch phones to live tracking above this speed (mph; 15 mph is about 24 km/h)",
           "speeding_mph": "Count it as speeding at or above this speed (mph)",
-          "crash_check": "Crash check (ask \"Are you OK?\" after a possible crash, then alert the family)"
+          "crash_check": "Crash check (ask \"Are you OK?\" after a possible crash, then alert the family)",
+          "external_location_services": "Allow public maps, address lookups and routing (sends map areas and coordinates to external providers)"
         }
       }
     }

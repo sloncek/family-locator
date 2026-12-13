@@ -25,7 +25,7 @@ def _box(key: str) -> SecretBox:
 
 
 def decrypt_payload(key: str, data: str) -> str:
-    return _box(key).decrypt(base64.b64decode(data)).decode("utf-8")
+    return _box(key).decrypt(base64.b64decode(data, validate=True)).decode("utf-8")
 
 
 def encrypt_payload(key: str, text: str) -> str:

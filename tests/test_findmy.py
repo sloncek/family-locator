@@ -19,11 +19,22 @@ CLIENT_ID = "https://example.com/app"
 APPLE_PW = "correct horse battery staple"
 
 
+class _Content:
+    def __init__(self, body):
+        self.body = body
+
+    async def iter_chunked(self, size):
+        raw = json.dumps(self.body).encode()
+        for start in range(0, len(raw), size):
+            yield raw[start:start + size]
+
+
 class Req:
     def __init__(self, method="POST", body=None):
         self.method = method
         self.headers = {"Accept-Language": "en"}
         self._body = body or {}
+        self.content = _Content(self._body)
 
     async def json(self):
         return dict(self._body)

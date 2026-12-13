@@ -1,8 +1,8 @@
-// Family Locator card v2.15.0  https://github.com/hurrell87/family-locator
+// Family Locator card v2.16.0  https://github.com/hurrell87/family-locator
 // custom:people-map-card -> live family map (Map / Satellite / 3D), trips, alerts, saved places, phones
 (() => {
   const ML_VER = '4.7.1';
-  const CARD_VER = '2.14.1';
+  const CARD_VER = '2.16.0';
   // Served by the integration itself (no CDN): works without internet access to unpkg and can't be swapped out.
   const ML_JS = `/family_locator_static/maplibre-gl.js?v=${ML_VER}`;
   const ML_CSS = `/family_locator_static/maplibre-gl.css?v=${ML_VER}`;
@@ -179,7 +179,15 @@
     return el;
   }
 
+  let externalServices = false;
+  // Purge location caches written by older versions; never persist locations again.
+  try {
+    Object.keys(localStorage).filter((k) => k.startsWith('fl.snap.') || k.startsWith('fl.geo.'))
+      .forEach((k) => localStorage.removeItem(k));
+  } catch (e) { /* storage unavailable */ }
+
   function buildStyle() {
+    if (!externalServices) return { version: 8, sources: {}, layers: [{ id: 'bg', type: 'background', paint: { 'background-color': '#0b1424' } }] };
     const ESRI = 'https://server.arcgisonline.com/ArcGIS/rest/services';
     return {
       version: 8,
@@ -343,29 +351,17 @@
     return p;
   }
   const snapKey = (t) => 'fl.snap.v2.' + Math.round(t.t0) + '.' + t.pts.length + '.' + Math.round(t.to.lat * 1e4) + '.' + Math.round(t.to.lon * 1e4);
-  function snapSave(key, val) {
-    try {
-      localStorage.setItem(key, JSON.stringify(val));
-    } catch (e) {
-      try {
-        Object.keys(localStorage).filter((k) => k.startsWith('fl.snap.')).slice(0, 40).forEach((k) => localStorage.removeItem(k));
-        localStorage.setItem(key, JSON.stringify(val));
-      } catch (e2) { /* storage full or unavailable */ }
-    }
-  }
+  function snapSave(key, val) { snapMem.set(key, val); }
   // Road snapping that leaves off-road stretches alone: a point counts as on a road only when the
   // matcher places it within 30 m of where the phone was, and a hop between two points only follows
   // the road when the road path is not a big detour. Everything else is drawn exactly as recorded.
   const OFFROAD_M = 30;
   async function snapTrip(t) {
+    if (!externalServices) return null;
     const key = snapKey(t);
     const mem = snapMem.get(key);
     if (mem && mem.coords) return mem;
     if (mem && mem.fail && Date.now() - mem.fail < 5 * 60e3) return null;
-    try {
-      const c = localStorage.getItem(key);
-      if (c) { const v = JSON.parse(c); snapMem.set(key, v); return v; }
-    } catch (e) { /* storage unavailable */ }
     const base = t.maxMph && t.maxMph < 12 ? SNAP_URL.foot : SNAP_URL.car;
     const pts = [];
     for (const p of t.pts) { const q = pts[pts.length - 1]; if (!q || mi(q, p) > 0.01) pts.push(p); }
@@ -382,7 +378,7 @@
         const url = base + chunk.map((p) => p.lon.toFixed(6) + ',' + p.lat.toFixed(6)).join(';')
           + '?geometries=geojson&overview=false&steps=true&gaps=ignore'
           + '&timestamps=' + ts.join(';') + '&radiuses=' + chunk.map(() => 40).join(';');
-        const res = await snapQueued(() => fetch(url).then((r) => { if (!r.ok && r.status !== 400) throw new Error('road matching ' + r.status); return r.json(); }));
+        const res = await snapQueued(() => { if (!externalServices) throw new Error('External location services disabled'); return fetch(url).then((r) => { if (!r.ok && r.status !== 400) throw new Error('road matching ' + r.status); return r.json(); }); });
         const tp = (res.code === 'Ok' && res.tracepoints) || [];
         const ms = (res.code === 'Ok' && res.matchings) || [];
         const on = chunk.map((p, k) => {
@@ -421,8 +417,9 @@
   }
 
   async function driveHome(lat, lon, hLat, hLon) {
+    if (!externalServices) throw new Error("External location services disabled");
     const url = SNAP_URL.car.replace('/match/', '/route/') + lon.toFixed(5) + ',' + lat.toFixed(5) + ';' + hLon.toFixed(5) + ',' + hLat.toFixed(5) + '?overview=false';
-    const res = await snapQueued(() => fetch(url).then((r) => r.json()));
+    const res = await snapQueued(() => { if (!externalServices) throw new Error("External location services disabled"); return fetch(url).then((r) => r.json()); });
     if (res.code !== 'Ok' || !res.routes || !res.routes.length) throw new Error('no route');
     return { mi: res.routes[0].distance / 1609.34, min: res.routes[0].duration / 60 };
   }
@@ -436,10 +433,6 @@
   function geoCached(lat, lon) {
     const k = geoKey(lat, lon);
     if (geoMem.has(k)) return geoMem.get(k);
-    try {
-      const c = localStorage.getItem(k);
-      if (c) { const v = JSON.parse(c); geoMem.set(k, v); return v; }
-    } catch (e) { /* storage unavailable */ }
     return undefined;
   }
   function geoLabel(j) {
@@ -451,6 +444,7 @@
     return { name: biz, addr, road: a.road || '', short: biz || street || town || addr };
   }
   function reverseGeo(lat, lon) {
+    if (!externalServices) return Promise.resolve(null);
     const k = geoKey(lat, lon);
     const c = geoCached(lat, lon);
     if (c !== undefined) return Promise.resolve(c);
@@ -458,9 +452,11 @@
     const failAt = geoMem.get(k + 'f');
     if (failAt && Date.now() - failAt < 5 * 60e3) return Promise.resolve(null);
     const run = geoQ.then(async () => {
+      if (!externalServices) throw new Error('External location services disabled');
       const wait = lastGeoReq + 1200 - Date.now();
       if (wait > 0) await new Promise((r) => setTimeout(r, wait));
       lastGeoReq = Date.now();
+      if (!externalServices) throw new Error('External location services disabled');
       const r = await fetch(`${GEO_URL}&lat=${(+lat).toFixed(5)}&lon=${(+lon).toFixed(5)}`);
       if (!r.ok) throw new Error('address lookup ' + r.status);
       return r.json();
@@ -469,7 +465,6 @@
     const p = run.then((j) => {
       const v = j && !j.error ? geoLabel(j) : null;
       geoMem.set(k, v);
-      try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { /* storage full */ }
       return v;
     }).catch(() => { geoMem.set(k + 'f', Date.now()); return null; })
       .finally(() => geoMem.delete(k + 'p'));
@@ -725,6 +720,13 @@
       this._sig = '';
     }
     set hass(h) {
+      const uid = h.user && h.user.id;
+      if (this._sessionUser !== uid) {
+        this._sessionUser = uid;
+        externalServices = false; snapMem.clear(); geoMem.clear();
+        this._hist = {}; this._drive = {}; this._fl = []; this._flAt = 0;
+        this._me = null; this._meReady = false;
+      }
       const u = this._config.units;
       U.metric = u === 'metric' || (u !== 'imperial' && !!(h.config && h.config.unit_system && h.config.unit_system.length === 'km'));
       this._raw = h;
@@ -953,6 +955,11 @@
     }
 
     async _fallback(err) {
+      if (!externalServices) {
+        this._root.querySelector(".mapnote").textContent = "Map unavailable. External location services are disabled.";
+        this._root.querySelector(".mapnote").classList.add("show");
+        return;
+      }
       this._mapFailed = true;
       this._root.querySelector('.modes').style.display = 'none';
       this._root.querySelector('.recenter').style.display = 'none';
@@ -962,8 +969,8 @@
       try {
         const box = this._root.querySelector('.mapbox');
         const ratio = Math.max(20, Math.round((box.clientHeight / Math.max(1, box.clientWidth)) * 100));
-        const ents = Object.keys(this._hass.states).filter((id) => id.startsWith('person.') || id.startsWith('zone.') || [].concat(this._config.trackers || []).includes(id)).map((e) => ({ entity: e }));
-        const el = await makeCard({ type: 'map', entities: ents, hours_to_show: this._hours, theme_mode: 'dark', aspect_ratio: ratio + '%', auto_fit: true }, this._hass);
+        const ents = Object.keys(this._hass.states).filter((id) => id.startsWith('zone.') || ((id.startsWith('person.') || [].concat(this._config.trackers || []).includes(id)) && this._canSee(id))).map((e) => ({ entity: e }));
+        const el = await makeCard({ type: 'map', entities: ents, hours_to_show: 0, theme_mode: 'dark', aspect_ratio: ratio + '%', auto_fit: true }, this._hass);
         const host = this._root.querySelector('.map');
         host.innerHTML = '';
         host.appendChild(el);
@@ -1220,7 +1227,17 @@
       if (!this._flPresent()) return;
       if (this._flAt && Date.now() - this._flAt < 30000) return;
       this._flBusy = true;
-      h.callWS({ type: 'family_locator/members' }).then((r) => { this._fl = r.members || []; this._flOk = true; this._me = r.me || null; this._hidden = r.hidden || []; this._flOwners(); })
+      h.callWS({ type: 'family_locator/members' }).then((r) => {
+        const allowed = r.external_location_services === true;
+        if (externalServices !== allowed) {
+          externalServices = allowed;
+          if (this._mapObj) { this._mapObj.remove(); this._markers = {}; this._pins = {}; this._mapObj = null; this._mapReady = false; this._mapInit = false; this._initMap(); }
+        }
+        const permissionKey = JSON.stringify([r.me, r.members.map((m) => m.id)]);
+        if (this._permissionKey !== permissionKey) {
+          this._permissionKey = permissionKey; this._hist = {}; this._drive = {}; snapMem.clear(); geoMem.clear();
+        }
+        this._fl = r.members || []; this._flOk = true; this._me = r.me || null; this._hidden = r.hidden || []; this._flOwners(); })
         .catch(() => { this._flOk = false; })
         .finally(() => { this._flBusy = false; this._meReady = true; this._flAt = Date.now(); this._sig = ''; this._update(); });
     }
@@ -1234,7 +1251,7 @@
     }
     _canSee(pid) {
       if (this._realAdmin() || this._isOwn(pid)) return true;
-      if (!this._me) return !(this._flPresent() && !this._meReady); // hide everyone until we know
+      if (!this._me) return !this._flPresent(); // hide everyone until we know
       if (this._me.see === 'all') return true;
       const ids = new Set(this._me.see || []);
       if (ids.has(pid)) return true;
@@ -1242,12 +1259,14 @@
       return !!(a && (a.device_trackers || []).some((t) => ids.has(t)));
     }
     _canHist(pid) {
-      if (this._realAdmin() || !this._me) return true;
+      if (this._realAdmin()) return true;
+      if (!this._me) return !this._flPresent();
       if (this._isOwn(pid)) return this._me.history !== 'none';
       return this._me.history === 'all' && this._canSee(pid);
     }
     _canLive(pid) {
-      if (this._realAdmin() || !this._me) return true;
+      if (this._realAdmin()) return true;
+      if (!this._me) return !this._flPresent();
       return !!this._me.live && this._canSee(pid);
     }
     _tapFollows() { return this._config.on_person_tap !== 'trail'; }
@@ -1842,6 +1861,7 @@
       f.err = null;
       this._showForm();
       try {
+        if (!externalServices) throw new Error('External location services disabled');
         const r = await fetch('https://nominatim.openstreetmap.org/search?format=jsonv2&limit=5' + (/^[a-z]{2}$/i.test(this._hass.config.country || '') ? '&countrycodes=' + this._hass.config.country.toLowerCase() : '') + '&q=' + encodeURIComponent(f.q.trim()));
         f.results = r.ok ? await r.json() : [];
         if (!f.results.length) f.err = tr('No matches. Try adding the city, or move the map to the spot and use the middle of the map.');

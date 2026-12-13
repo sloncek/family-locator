@@ -45,6 +45,7 @@ def ws_members(hass: HomeAssistant, connection, msg: dict[str, Any]) -> None:
     connection.send_result(msg["id"], {
         "members": [fl.member_info(mid) for mid in fl.members if access.can_see(fl, user, mid)],
         "now": int(time.time()),
+        "external_location_services": fl.external_services,
         "admin": bool(user and user.is_admin),
         "me": access.perms_for(fl, user),
         "hidden": sorted(fl.data.get("hidden", [])),

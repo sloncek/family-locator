@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 import math
+import secrets
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -140,6 +141,7 @@ class CrashWatch:
     def _ask(self, mid: str, case: dict[str, Any], now: float) -> None:
         m = self.fl.members[mid]
         svc = self.fl._companion(m)[0]
+        case["action_token"] = secrets.token_urlsafe(18)
         case["asked"] = now
         if not svc:
             self._alert(mid, case, "has no Home Assistant app to ask")
@@ -156,8 +158,8 @@ class CrashWatch:
         test = tr("This is a test.") + " " if case["test"] else ""
         data = self._loud(f"fl_crash_{mid}")
         data["actions"] = [
-            {"action": ACTION_OK + mid, "title": tr("I'm OK")},
-            {"action": ACTION_HELP + mid, "title": tr("Need help")},
+            {"action": ACTION_OK + mid + ":" + case["action_token"], "title": tr("I'm OK")},
+            {"action": ACTION_HELP + mid + ":" + case["action_token"], "title": tr("Need help")},
         ]
         self._notify(
             svc, pre + tr("Are you OK?"),
@@ -197,6 +199,7 @@ class CrashWatch:
         m = self.fl.members[mid]
         first = m["name"].split(" ")[0]
         case["stage"] = "done"
+        case["action_token"] = secrets.token_urlsafe(18)
         case["closed"] = time.time()
         pre = tr("TEST: ") if case["test"] else ""
         test = tr("This is a test.") + " " if case["test"] else ""
@@ -210,7 +213,7 @@ class CrashWatch:
             "clickAction": "/mobile-dashboard/home", "url": "/mobile-dashboard/home",
             "actions": [
                 {"action": "URI", "title": tr("Open in Maps"), "uri": maps},
-                {"action": ACTION_ACK + mid, "title": tr("Got it")},
+                {"action": ACTION_ACK + mid + ":" + case["action_token"], "title": tr("Got it")},
             ],
         })
         sent = 0
@@ -240,10 +243,10 @@ class CrashWatch:
 
     def _on_ack(self, mid: str, event: Event) -> None:
         """Clear the alert everywhere and tell the rest of the family who has it (first tap wins)."""
-        self._clear_alert(mid)
         case = self.cases.get(mid)
-        if not case or case.get("acked_by"):
+        if not case or case.get("stage") != "done" or case.get("acked_by"):
             return
+        self._clear_alert(mid)
         acker_id, acker_name = self._member_for_user(event.context.user_id)
         case["acked_by"] = acker_id or acker_name
         case["closed"] = time.time()
@@ -267,6 +270,16 @@ class CrashWatch:
     @callback
     def _on_action(self, event: Event) -> None:
         action = event.data.get("action") or ""
+        if not isinstance(action, str):
+            return
+        base, sep, token = action.rpartition(":")
+        if not sep:
+            return
+        prefix = next((p for p in (ACTION_OK, ACTION_HELP, ACTION_ACK) if base.startswith(p)), None)
+        case = self.cases.get(base[len(prefix):]) if prefix else None
+        if not case or not secrets.compare_digest(token, case.get("action_token", "")):
+            return
+        action = base
         if action.startswith(ACTION_ACK):
             self._on_ack(action[len(ACTION_ACK):], event)
             return

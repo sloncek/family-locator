@@ -67,7 +67,6 @@ def render_page(
 
     ios = any(k in user_agent for k in ("iPhone", "iPad", "iPod"))
     name = html.escape(member["name"].split(" ")[0])
-    link_attr = html.escape(link, quote=True)
     body = f"""
 <div class="logo">📍</div>
 <h1>{T("Hi {name}! Join Family Locator", name=name)}</h1>
@@ -86,7 +85,7 @@ def render_page(
 <div id="ci" class="{'' if ios else 'hide'}">{T("<b>First:</b> in OwnTracks tap the <b>&#9432;</b> button on the map, then <b>Settings</b> &rarr; <b>Remote Control</b> and turn on <b>Allow external configuration</b> (tap <b>Continue</b>). Without this, OwnTracks says &ldquo;URI or file configuration not allowed&rdquo;. You can turn it back off once your phone is connected.")}
 <div class="note">{T("If OwnTracks says &ldquo;You need to setup your own OwnTracks server&rdquo;, just tap <b>Continue</b>. Your family's Home Assistant is the server, and the button below sets it up.")}</div></div>
 <div style="margin-top:10px">{T("Then come back here and tap the button. OwnTracks opens and sets itself up. If it asks to import a configuration, tap <b>Import</b> / <b>OK</b>.")}</div>
-<a class="btn go" id="go" href="{link_attr}">{T("Connect my phone")}</a>
+<a class="btn go" id="go" aria-disabled="true">{T("Connect my phone")}</a>
 <div class="note" id="lock" style="display:none">&#128274; {T("Your location will be encrypted on your phone, so only your family's Home Assistant can read it.")}</div>
 <div class="note">{T("This link is just for you. It stops working once your phone connects.")}</div>
 </div>
@@ -109,9 +108,10 @@ document.getElementById('tc'+k).classList.toggle('on',k===w)}}}}</script>
         cfg_js = json.dumps(cfg, separators=(",", ":")).replace("</", "<\\/")
         body += (
             "<script>(function(){var k=new URLSearchParams(location.hash.slice(1)).get('k');"
-            f"var c={cfg_js};if(!k)return;c.encryptionKey=k;"
+            f"var c={cfg_js};if(!k || !/^[A-Za-z0-9]{{32}}$/.test(k)){{document.getElementById('go').textContent='Incomplete setup link: ask for a new link';return;}}c.encryptionKey=k;"
             "var b=btoa(unescape(encodeURIComponent(JSON.stringify(c))));"
             "document.getElementById('go').href='owntracks:///config?inline='+encodeURIComponent(b);"
+            "document.getElementById('go').removeAttribute('aria-disabled');"
             "document.getElementById('lock').style.display='block';})();</script>"
         )
     return _doc(T("Join Family Locator"), body, lang)
