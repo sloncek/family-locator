@@ -1,6 +1,6 @@
 {
   "date": "2026-12-13",
-  "scope": "Fresh resolution of the two pinned manifest requirements on Python 3.13; excludes Home Assistant Core constraints and test tools. Not a deployment lockfile.",
+  "scope": "Fresh resolution of the tested minimum versions pynacl==1.6.2 and pyicloud==2.6.4 on macOS/Python 3.13; excludes Home Assistant Core constraints and test tools. Manifest permits newer HA-managed versions. Not a deployment lockfile.",
   "command": "pip-audit --disable-pip --no-deps -r <uv-resolved-runtime-requirements> --format json",
   "result": {
     "dependencies": [

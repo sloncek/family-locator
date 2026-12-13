@@ -8,7 +8,7 @@
 - Validate coordinates/telemetry/timestamps, bound requests, protect setup pages and database file permissions.
 - Make public maps, geocoding and routing opt-in; remove persistent browser location caches.
 - Clean up abandoned Apple sessions, serialize sign-in steps and restore pending links after restart.
-- Bind crash-notification actions to random per-case tokens. Pin direct runtime dependencies and CI actions.
+- Bind crash-notification actions to random per-case tokens. Raise audited dependency minimums while following HA Core constraints; pin CI action wrappers.
 - Read [the security review](docs/security-review.md) and [upgrade guide](docs/security-upgrade.md) before upgrading.
 
 ## 0.6.0
