@@ -179,13 +179,16 @@ Home Assistant's phone apps can't show a live map as a home-screen widget, but y
 
 ## Who can see what
 
-Admins always see everything. For anyone else with a Home Assistant login, tap them on the map and choose
-**Permissions**: pick who they can see, whether they see trip history (everyone's, only their own, or none) and
-whether they can follow someone live.
+Admins always see everything. Unconfigured non-admin logins see only themselves and their own trip history,
+with no live tracking. An admin can tap a person on the map and choose **Permissions** to pick who their login
+can see, whether they see trip history (everyone's, only their own, or none) and whether they can follow someone
+live.
 
-**Wall displays and tablets:** a login without a phone (a wall display, a kitchen tablet, a login made for MQTT)
-is never shown on the map or in the People list, and it sees everything by default, like an admin, without being
-able to change anything. To limit one, use **Phones → Permissions for wall displays and other logins**. Details and limits are in [SECURITY.md](SECURITY.md#permissions-for-each-login).
+**Wall displays and tablets:** unconfigured non-admin logins without a phone have the same restricted defaults.
+If the login has no linked person, it has no own person or trips to see. People without a device tracker are left
+off the map and People list. To grant or change access, an admin can use **Phones → Permissions**. Existing stored
+grants, including automatically stored grants from older versions, remain in effect and should be reviewed.
+Details and limits are in [SECURITY.md](SECURITY.md#authentication-and-authorization).
 
 ## Saved places and alerts
 
