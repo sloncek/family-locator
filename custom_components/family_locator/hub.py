@@ -425,7 +425,12 @@ class FamilyLocator:
         from homeassistant.components import cloud  # noqa: PLC0415
 
         if cloud.async_is_logged_in(self.hass):
-            await cloud.async_delete_cloudhook(self.hass, webhook_id)
+            try:
+                await cloud.async_delete_cloudhook(self.hass, webhook_id)
+            except ValueError as err:
+                hooks = self.hass.data[cloud.DATA_CLOUD].client.cloudhooks
+                if str(err) != "Hook is not enabled for the cloud." or webhook_id in hooks:
+                    raise
 
     # ---------- where each person's location comes from ----------
     # Idea and approach from Family Map by woody4165 (github.com/VicB3C/family-map), a project derived
@@ -583,10 +588,25 @@ class FamilyLocator:
             "enc_key": new_key(),
             "enc_on": False,
         }
+        previous_recent = self._recent.get(mid)
         self.members[mid] = m
         self._recent[mid] = deque(maxlen=200)
-        self._register_member_hook(mid, m)
-        await self._save()
+        registered = False
+        try:
+            self._register_member_hook(mid, m)
+            registered = True
+            await self._save()
+        except BaseException:
+            if self.members.get(mid) is m:
+                self.members.pop(mid)
+                if previous_recent is None:
+                    self._recent.pop(mid, None)
+                else:
+                    self._recent[mid] = previous_recent
+                if registered:
+                    webhook.async_unregister(self.hass, m["webhook_id"])
+                await lifecycle.async_finish(self._save())
+            raise
         async_dispatcher_send(self.hass, SIGNAL_MEMBER_ADDED, mid)
         return m
 
@@ -605,13 +625,12 @@ class FamilyLocator:
         async_dispatcher_send(self.hass, SIGNAL_MEMBER_UPDATED.format(mid))
         return m
 
-    async def async_remove_member(self, mid: str, delete_history: bool = True, *,
-                                  cleanup_findmy: bool = True) -> None:
+    async def async_remove_member(self, mid: str, delete_history: bool = True) -> None:
         async with lifecycle.member_lock(self, mid):
-            await lifecycle.async_finish(self._async_remove_member_locked(mid, delete_history, cleanup_findmy))
+            await lifecycle.async_finish(self._async_remove_member_locked(mid, delete_history))
 
-    async def _async_remove_member_locked(self, mid: str, delete_history: bool, cleanup_findmy: bool = True) -> None:
-        if self.findmy and cleanup_findmy:
+    async def _async_remove_member_locked(self, mid: str, delete_history: bool) -> None:
+        if self.findmy:
             await self.findmy._async_stop_locked(mid)
         if delete_history:
             await self.hass.async_add_executor_job(self.db.delete_member, mid)
@@ -625,6 +644,33 @@ class FamilyLocator:
         await self._save()
         self._listen_sources()
         await self._delete_cloudhook(m["webhook_id"])
+        async_dispatcher_send(self.hass, SIGNAL_MEMBER_UPDATED.format(mid))
+        reg = dr.async_get(self.hass)
+        if dev := reg.async_get_device(identifiers={(DOMAIN, mid)}):
+            reg.async_remove_device(dev.id)
+
+    async def async_discard_new_member(self, mid: str, member: dict[str, Any],
+                                       invite_token: str | None, findmy_token: str | None) -> None:
+        """Rollback only the member and links created by a failed add."""
+        async with lifecycle.member_lock(self, mid):
+            await lifecycle.async_finish(self._async_discard_new_member_locked(
+                mid, member, invite_token, findmy_token,
+            ))
+
+    async def _async_discard_new_member_locked(self, mid: str, member: dict[str, Any],
+                                               invite_token: str | None, findmy_token: str | None) -> None:
+        if self.members.get(mid) is not member:
+            return
+        if invite_token and invite_token in self.data["invites"]:
+            await self._drop_invite(invite_token)
+        if findmy_token and self.findmy and findmy_token in self.findmy.links:
+            await self.findmy._drop(findmy_token)
+        self.members.pop(mid)
+        self._source_versions.pop(mid, None)
+        self._recent.pop(mid, None)
+        webhook.async_unregister(self.hass, member["webhook_id"])
+        await self._save()
+        self._listen_sources()
         async_dispatcher_send(self.hass, SIGNAL_MEMBER_UPDATED.format(mid))
         reg = dr.async_get(self.hass)
         if dev := reg.async_get_device(identifiers={(DOMAIN, mid)}):

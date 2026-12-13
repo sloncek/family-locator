@@ -6,6 +6,8 @@
 - Ignore queued tracker events after a source change or member replacement.
 - Prevent simultaneous assignment of one tracker to multiple members.
 - Resolve setup URLs before creating a member or replacing existing invitations.
+- Recheck source eligibility under the member lock and handle absent Nabu Casa cloudhooks.
+- Test pyicloud 2.7.0 and 2026.11.1 offline and avoid redundant cached-device refreshes.
 - Require encrypted OwnTracks requests from first connection; reject malformed and replayed requests before side effects.
 - Enforce phone reply visibility using the linked HA login; use restrictive defaults for unconfigured logins.
 - Rotate credentials for all reissued/revoked open invitations and enforce expiration on first connection.

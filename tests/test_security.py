@@ -339,6 +339,105 @@ async def test_cancelled_reissue_during_failed_url_lookup_preserves_existing_lin
     assert invite["token"] in fl.data["invites"] and link["token"] in fl.findmy.links
 
 
+@pytest.mark.parametrize("failure", ["none", "rotation", "add_save"])
+async def test_cloud_add_handles_missing_hook_and_rolls_back_preflight(
+    hass, hass_ws_client, hass_admin_user, monkeypatch, failure,
+):
+    import sys
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from hass_nabucasa.cloudhooks import Cloudhooks
+
+    fl = await _setup(hass)
+    await fl.async_add_member("Existing")
+    original_data = json.loads(json.dumps(fl.data))
+    await hass.async_add_executor_job(fl.db.delete_member, "new")
+    await hass.async_add_executor_job(fl.db.add, "new", {**location(), "received": int(time.time()), "backfilled": 0})
+    rows = await hass.async_add_executor_job(fl.db.track, "new", 0, int(time.time()) + 60)
+    session_file = Path(fl.findmy.base) / "new" / "keep"
+    session_file.parent.mkdir(parents=True, exist_ok=True)
+    session_file.write_text("existing session")
+
+    client = SimpleNamespace(cloudhooks={})
+
+    async def update(hooks):
+        client.cloudhooks = hooks
+
+    client.async_cloudhooks_update = update
+    cloud_state = SimpleNamespace(client=client, events=SimpleNamespace(publish=AsyncMock()))
+    hooks = Cloudhooks.__new__(Cloudhooks)
+    hooks._cloud = cloud_state
+    hooks.async_publish_cloudhooks = AsyncMock()
+    deleted = []
+
+    async def delete(_hass, webhook_id):
+        deleted.append(webhook_id)
+        await hooks.async_delete(webhook_id)
+
+    async def create(_hass, webhook_id):
+        client.cloudhooks[webhook_id] = {"cloudhook_url": "https://example.com/" + webhook_id}
+        return client.cloudhooks[webhook_id]["cloudhook_url"]
+
+    cloud = SimpleNamespace(DATA_CLOUD="test_cloud", async_is_logged_in=lambda _hass: True,
+                            async_active_subscription=lambda _hass: True,
+                            async_get_or_create_cloudhook=create, async_delete_cloudhook=delete)
+    hass.data["test_cloud"] = cloud_state
+    hass.config.components.add("cloud")
+    monkeypatch.setitem(sys.modules, "homeassistant.components.cloud", cloud)
+    monkeypatch.setattr("homeassistant.components.cloud", cloud, raising=False)
+    if failure == "rotation":
+        async def fail_rotation(_mid):
+            raise OSError("rotation failed")
+        monkeypatch.setattr(fl, "_rotate_phone_locked", fail_rotation)
+    if failure == "add_save":
+        original_save = fl._save
+        failed = False
+
+        async def fail_once():
+            nonlocal failed
+            if "new" in fl.members and not failed:
+                failed = True
+                raise OSError("member save failed")
+            await original_save()
+
+        monkeypatch.setattr(fl, "_save", fail_once)
+
+    refresh = await hass.auth.async_create_refresh_token(hass_admin_user, "https://example.com/app")
+    ws = await hass_ws_client(hass, hass.auth.async_create_access_token(refresh))
+    await ws.send_json_auto_id({"type": "family_locator/add", "name": "New"})
+    result = await ws.receive_json()
+    if failure != "none":
+        assert not result["success"]
+        assert fl.data == original_data and not client.cloudhooks
+        assert await hass.async_add_executor_job(fl.db.track, "new", 0, int(time.time()) + 60) == rows
+        assert session_file.read_text() == "existing session"
+    else:
+        assert result["success"]
+        assert any(not hook.startswith("fljoin_") for hook in deleted)
+        assert "fljoin_" + result["result"]["invite"]["token"] in client.cloudhooks
+
+
+@pytest.mark.parametrize("message", ["unrelated failure", "Hook is not enabled for the cloud."])
+async def test_cloud_delete_does_not_hide_unrelated_value_errors(hass, monkeypatch, message):
+    import sys
+    from types import SimpleNamespace
+
+    fl = await _setup(hass)
+    hass.config.components.add("cloud")
+
+    async def fail(_hass, _webhook_id):
+        raise ValueError(message)
+
+    cloud = SimpleNamespace(DATA_CLOUD="test_cloud", async_is_logged_in=lambda _hass: True,
+                            async_delete_cloudhook=fail)
+    hass.data["test_cloud"] = SimpleNamespace(client=SimpleNamespace(cloudhooks={"existing": {}}))
+    monkeypatch.setitem(sys.modules, "homeassistant.components.cloud", cloud)
+    monkeypatch.setattr("homeassistant.components.cloud", cloud, raising=False)
+    with pytest.raises(ValueError, match=message):
+        await fl._delete_cloudhook("existing")
+
+
 async def test_resource_limits_preserve_pending_commands(hass):
     fl, m, _ = await phone(hass)
     req = _Req(envelope(m['enc_key'], location()))

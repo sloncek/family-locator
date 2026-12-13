@@ -15,7 +15,7 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 from homeassistant.core import Event, HomeAssistant, State
 from homeassistant.setup import async_setup_component
 
-from custom_components.family_locator import lifecycle
+from custom_components.family_locator import lifecycle, websocket_api as fl_ws
 from custom_components.family_locator.const import DOMAIN, SOURCE_OWNTRACKS
 from custom_components.family_locator.crypto import encrypt_payload
 from tests.test_encrypted_reply import _Req
@@ -126,7 +126,7 @@ async def test_concurrent_tracker_assignment_has_one_owner(hass, hass_ws_client,
     one = await _ws(hass, hass_ws_client, hass_admin_user)
     two = await _ws(hass, hass_ws_client, hass_admin_user)
     entered, release = asyncio.Event(), asyncio.Event()
-    original = fl.async_set_source
+    original = fl._async_set_source_locked
     arrivals = 0
 
     async def simultaneous(mid, source):
@@ -137,7 +137,7 @@ async def test_concurrent_tracker_assignment_has_one_owner(hass, hass_ws_client,
         await release.wait()
         await original(mid, source)
 
-    monkeypatch.setattr(fl, "async_set_source", simultaneous)
+    monkeypatch.setattr(fl, "_async_set_source_locked", simultaneous)
     if operation == "set":
         args = [{"type": "family_locator/set_source", "member": mid, "source": GOOGLE} for mid in ("nana", "pop")]
     else:
@@ -151,6 +151,67 @@ async def test_concurrent_tracker_assignment_has_one_owner(hass, hass_ws_client,
     assert next(result for result in results if not result["success"])["error"]["code"] == "source_in_use"
     owners = [mid for mid, member in fl.members.items() if fl.source_of(member) == GOOGLE]
     assert len(owners) == 1 and fl._sources[GOOGLE] == owners[0]
+
+
+@pytest.mark.parametrize("change", ["person", "findmy", "replaced"])
+async def test_set_source_rechecks_member_under_lock(hass, hass_ws_client, hass_admin_user, monkeypatch, change):
+    fl = await _setup(hass)
+    _google(hass, GOOGLE, 41.40, -82.20)
+    hass.states.async_set("person.nana", "not_home", {"device_trackers": [GOOGLE]})
+    member = await fl.async_add_member("Nana", person="person.nana")
+    if change == "findmy":
+        member["findmy"] = {"state": "ok"}
+    ws = await _ws(hass, hass_ws_client, hass_admin_user)
+    lock = lifecycle.member_lock(fl, "nana")
+    entered = asyncio.Event()
+    original_lock = lifecycle.member_lock
+
+    def observe(owner, mid):
+        if owner is fl and mid == "nana":
+            entered.set()
+        return original_lock(owner, mid)
+
+    async with lock:
+        monkeypatch.setattr(lifecycle, "member_lock", observe)
+        task = asyncio.create_task(_call(ws, type="family_locator/set_source", member="nana",
+                                         source="findmy" if change == "findmy" else GOOGLE))
+        await asyncio.wait_for(entered.wait(), 10)
+        if change == "person":
+            await fl._async_update_member_locked("nana", person="person.other")
+        elif change == "findmy":
+            member["findmy"]["state"] = "stopping"
+        else:
+            await fl._async_remove_member_locked("nana", delete_history=False)
+            await fl.async_add_member("Nana", person="person.nana")
+    result = await task
+    assert not result["success"]
+    assert result["error"]["code"] == {"person": "bad_source", "findmy": "findmy_not_set_up",
+                                        "replaced": "not_found"}[change]
+    assert fl.source_of(fl.members["nana"]) == SOURCE_OWNTRACKS
+
+
+async def test_add_rechecks_tracker_after_person_changes(hass, hass_ws_client, hass_admin_user, monkeypatch):
+    fl = await _setup(hass)
+    _google(hass, GOOGLE, 41.40, -82.20)
+    hass.states.async_set("person.nana", "not_home", {"device_trackers": [GOOGLE]})
+    ws = await _ws(hass, hass_ws_client, hass_admin_user)
+    entered, release = asyncio.Event(), asyncio.Event()
+    original = fl_ws._set_source_checked
+
+    async def delayed(*args):
+        entered.set()
+        await release.wait()
+        return await original(*args)
+
+    monkeypatch.setattr(fl_ws, "_set_source_checked", delayed)
+    task = asyncio.create_task(_call(ws, type="family_locator/add", name="Nana",
+                                     person="person.nana", source=GOOGLE))
+    await asyncio.wait_for(entered.wait(), 10)
+    await fl.async_update_member("nana", person="person.other")
+    release.set()
+    result = await task
+    assert not result["success"] and result["error"]["code"] == "bad_source"
+    assert "nana" not in fl.members
 
 
 async def test_only_admins_change_sources(hass, hass_ws_client):

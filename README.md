@@ -74,7 +74,9 @@ GPS is only as good as the phone's view of the sky. Inside buildings, a location
 
 ## What you need
 
-1. **Home Assistant 2026.10.4 or newer.** Dependency compatibility is tested against 2026.10.4; later Home Assistant releases may change their shared dependency pins.
+1. **Home Assistant 2026.10.4 or newer.** The full integration suite runs against 2026.10.4.
+   The pyicloud 2026.11.1 API used by Home Assistant 2026.12.2 is also tested offline; Apple sign-in
+   and live location retrieval are not verified by those tests. Later releases may change shared dependency pins.
 2. **A way for phones to reach your Home Assistant from outside your home.** You need one of these:
    - **Home Assistant Cloud (Nabu Casa).** This is the easiest: Family Locator uses it automatically. Phones talk to it through private, random cloud addresses.
    - **A Cloudflare Tunnel** (free) with your own domain.

@@ -122,24 +122,32 @@ async def _add_member(fl, connection, msg: dict[str, Any]) -> None:
             )
     invite_prepared = await fl.async_prepare_invite(msg["findmy_backup"]) if src == SOURCE_OWNTRACKS else None
     findmy_prepared = await fl.findmy.async_prepare_link() if src == SOURCE_FINDMY else None
-    m = await fl.async_add_member(msg["name"], msg["kid"], msg.get("person"))
-    if src == SOURCE_OWNTRACKS:
-        inv = await fl.async_create_invite(m["id"], msg["hours"], findmy_backup=msg["findmy_backup"],
-                                           prepared=invite_prepared)
-        return connection.send_result(msg["id"], {"member": fl.member_info(m["id"]), "invite": inv})
-    if src == SOURCE_FINDMY:
-        # Find My only: their setup link is just the Apple sign-in, done by them.
-        link = await fl.findmy.async_create_link(m["id"], "only", msg["hours"], prepared=findmy_prepared)
-        await fl.async_set_source(m["id"], SOURCE_FINDMY)
-        return connection.send_result(msg["id"], {"member": fl.member_info(m["id"]), "invite": link})
-    # Located by a tracker Home Assistant already has: no OwnTracks setup link.
+    m = None
     try:
-        await fl.async_set_source(m["id"], src)
-    except SourceInUse:
-        await fl.async_remove_member(m["id"], delete_history=False, cleanup_findmy=False)
-        return connection.send_error(
-            msg["id"], "source_in_use", "That tracker already locates someone else",
-        )
+        m = await fl.async_add_member(msg["name"], msg["kid"], msg.get("person"))
+        if src == SOURCE_OWNTRACKS:
+            inv = await fl.async_create_invite(m["id"], msg["hours"], findmy_backup=msg["findmy_backup"],
+                                               prepared=invite_prepared)
+            return connection.send_result(msg["id"], {"member": fl.member_info(m["id"]), "invite": inv})
+        if src == SOURCE_FINDMY:
+            link = await fl.findmy.async_create_link(m["id"], "only", msg["hours"], prepared=findmy_prepared)
+            await fl.async_set_source(m["id"], SOURCE_FINDMY)
+            return connection.send_result(msg["id"], {"member": fl.member_info(m["id"]), "invite": link})
+        error = await _set_source_checked(fl, m["id"], src, m)
+        if error:
+            await fl.async_discard_new_member(m["id"], m, None, None)
+            return connection.send_error(msg["id"], *error)
+    except Exception:
+        inv_token = invite_prepared[0] if invite_prepared else None
+        fm_token = (invite_prepared[2][0] if invite_prepared and invite_prepared[2]
+                    else findmy_prepared[0] if findmy_prepared else None)
+        if m is not None:
+            await fl.async_discard_new_member(m["id"], m, inv_token, fm_token)
+        if inv_token:
+            await fl._delete_cloudhook("fljoin_" + inv_token)
+        if fm_token:
+            await fl._delete_cloudhook("flfm_" + fm_token)
+        raise
     connection.send_result(msg["id"], {"member": fl.member_info(m["id"]), "invite": None})
 
 
@@ -298,22 +306,33 @@ async def ws_set_source(hass: HomeAssistant, connection, msg: dict[str, Any]) ->
     if fl is None:
         return _not_ready(connection, msg)
     mid, src = msg["member"], msg["source"]
-    if mid not in fl.members:
+    member = fl.members.get(mid)
+    if member is None:
         return connection.send_error(msg["id"], "not_found", "Unknown member")
-    if src == SOURCE_FINDMY:
-        if not (fl.members[mid].get("findmy") or {}).get("state") == "ok":
-            return connection.send_error(msg["id"], "findmy_not_set_up", "Send them a Find My setup link first")
-    elif src != SOURCE_OWNTRACKS:
-        cand = {c["id"]: c for c in fl.source_candidates(mid)}
-        if src not in cand:
-            return connection.send_error(msg["id"], "bad_source", "That tracker isn't one of this person's trackers")
-        if cand[src].get("in_use_by"):
-            return connection.send_error(msg["id"], "source_in_use", "That tracker already locates someone else")
-    try:
-        await fl.async_set_source(mid, src)
-    except SourceInUse:
-        return connection.send_error(msg["id"], "source_in_use", "That tracker already locates someone else")
+    error = await _set_source_checked(fl, mid, src, member)
+    if error:
+        return connection.send_error(msg["id"], *error)
     connection.send_result(msg["id"], fl.member_info(mid))
+
+
+async def _set_source_checked(fl, mid: str, src: str, member: dict[str, Any]) -> tuple[str, str] | None:
+    async with lifecycle.member_lock(fl, mid):
+        if fl.members.get(mid) is not member:
+            return "not_found", "Unknown member"
+        if src == SOURCE_FINDMY:
+            if not (member.get("findmy") or {}).get("state") == "ok":
+                return "findmy_not_set_up", "Send them a Find My setup link first"
+        elif src != SOURCE_OWNTRACKS:
+            cand = {c["id"]: c for c in fl.source_candidates(mid)}
+            if src not in cand:
+                return "bad_source", "That tracker isn't one of this person's trackers"
+            if cand[src].get("in_use_by"):
+                return "source_in_use", "That tracker already locates someone else"
+        try:
+            await lifecycle.async_finish(fl._async_set_source_locked(mid, src))
+        except SourceInUse:
+            return "source_in_use", "That tracker already locates someone else"
+    return None
 
 
 # Find My for iPhones: the person signs in to Apple themselves, on their own setup link.

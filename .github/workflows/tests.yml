@@ -29,6 +29,20 @@ jobs:
           pip check
       - run: pytest -q
 
+  pyicloud-compat:
+    name: Offline pyicloud ${{ matrix.pyicloud }}
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        pyicloud: ["2.7.0", "2026.11.1"]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.14"
+      - run: pip install 'pytest==9.0.3' 'pyicloud==${{ matrix.pyicloud }}'
+      - run: PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest -q -c /dev/null -p no:cacheprovider --confcutdir=tests/compat tests/compat/test_pyicloud.py
+
   frontend-security:
     name: Frontend security
     runs-on: ubuntu-latest
