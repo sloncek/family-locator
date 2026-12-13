@@ -145,12 +145,12 @@ class FindMyService:
         self.links.pop(token, None)
         webhook.async_unregister(self.hass, _hook(token))
 
-    async def _drop(self, token: str) -> None:
+    async def _drop(self, token: str, *, defer_errors: bool = False) -> None:
         self._unlink(token)
         self.fl._mark_cloudhook_cleanup(_hook(token))
         await self.fl.async_save()
         await self._discard_pending(token)
-        await self.fl._delete_cloudhook(_hook(token))
+        await self.fl._delete_cloudhook(_hook(token), defer_errors=defer_errors)
 
     async def _discard_pending(self, token: str) -> None:
         await self.hass.async_add_executor_job(fm.forget, self.base, f"pending_{token}")
@@ -334,7 +334,7 @@ class FindMyService:
             await self.fl._async_set_source_locked(mid, SOURCE_FINDMY)
         link["used"] = True
         self._pending.pop(token, None)
-        await self._drop(token)
+        await self._drop(token, defer_errors=True)
         await self.fl.async_save()
         async_dispatcher_send(self.hass, SIGNAL_MEMBER_UPDATED.format(mid))
         # The page shows messages as plain text, so nothing here is HTML.

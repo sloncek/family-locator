@@ -445,7 +445,7 @@ class FamilyLocator:
         base = get_url(self.hass, allow_internal=False, allow_ip=False, require_ssl=True, prefer_external=True)
         return f"{base}{webhook.async_generate_path(webhook_id)}"
 
-    async def _delete_cloudhook(self, webhook_id: str) -> None:
+    async def _delete_cloudhook(self, webhook_id: str, *, defer_errors: bool = False) -> None:
         cloud = None
         if "cloud" in self.hass.config.components:
             from homeassistant.components import cloud as cloud_component  # noqa: PLC0415
@@ -467,9 +467,22 @@ class FamilyLocator:
                 hooks = self.hass.data[cloud.DATA_CLOUD].client.cloudhooks
                 if str(err) != "Hook is not enabled for the cloud." or webhook_id in hooks:
                     raise
-        except Exception:
-            await self._queue_cloudhook_cleanup(webhook_id)
-            raise
+        except Exception as err:
+            try:
+                await self._queue_cloudhook_cleanup(webhook_id)
+                if defer_errors:
+                    # Confirm persistence even when this ID was already queued in memory.
+                    await self._save()
+            except Exception as storage_err:
+                _LOGGER.error("Cloudhook cleanup retry persistence failed: %s", type(storage_err).__name__)
+                raise
+            if not defer_errors:
+                raise
+            reason = type(err).__name__
+            if isinstance(err, OSError) and err.errno is not None:
+                reason += f" (errno {err.errno})"
+            _LOGGER.warning("Cloudhook cleanup failed: %s; retry persisted", reason)
+            return
         changed = False
         pending = self.data.get("pending_cloudhook_deletions", [])
         if webhook_id in pending:
@@ -896,15 +909,15 @@ class FamilyLocator:
         if errors:
             raise ExceptionGroup("Invitation revocation cleanup failed", errors)
 
-    async def _drop_invite(self, token: str) -> None:
+    async def _drop_invite(self, token: str, *, defer_errors: bool = False) -> None:
         inv = self.data["invites"].pop(token, None)
         hook = _invite_hook_id(token)
         webhook.async_unregister(self.hass, hook)
         self._mark_cloudhook_cleanup(hook)
         await self._save()
         if inv and inv.get("fm") and self.findmy:
-            await self.findmy._drop(inv["fm"])
-        await self._delete_cloudhook(hook)
+            await self.findmy._drop(inv["fm"], defer_errors=defer_errors)
+        await self._delete_cloudhook(hook, defer_errors=defer_errors)
 
     @callback
     def _register_member_hook(self, mid: str, m: dict[str, Any]) -> None:
@@ -1120,7 +1133,7 @@ class FamilyLocator:
                 if inv["member"] == mid:
                     inv["used"] = True
                     inv.pop("fm", None)
-                    await self._drop_invite(token)
+                    await self._drop_invite(token, defer_errors=True)
             changed = True
         if changed:
             await self._save()

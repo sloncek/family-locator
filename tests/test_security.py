@@ -426,7 +426,44 @@ async def test_first_location_succeeds_when_invite_cloudhook_cleanup_is_deferred
     assert not hooks and not fl.data.get("pending_cloudhook_deletions")
 
 
-async def test_first_location_propagates_other_cloud_cleanup_failures(hass, monkeypatch):
+async def test_first_location_replies_when_cloud_cleanup_fails(hass, hass_client, monkeypatch, caplog):
+    import sys
+    from types import SimpleNamespace
+
+    fl, member, invite = await phone(hass)
+    hook = "fljoin_" + invite["token"]
+    fl.data["known_cloudhooks"] = [hook]
+    fl._pending[member["id"]] = [{"_type": "cmd", "action": "reportLocation"}]
+    await fl.async_save()
+    failing = True
+
+    async def fail_delete(_hass, _hook):
+        if failing:
+            raise OSError("cloud deletion failed")
+
+    cloud = SimpleNamespace(async_is_logged_in=lambda _hass: True, async_delete_cloudhook=fail_delete)
+    hass.config.components.add("cloud")
+    monkeypatch.setitem(sys.modules, "homeassistant.components.cloud", cloud)
+    monkeypatch.setattr("homeassistant.components.cloud", cloud, raising=False)
+    client = await hass_client()
+    body = envelope(member["enc_key"], location())
+    response = await client.post("/api/webhook/" + member["webhook_id"], json=body)
+    assert response.status == 200
+    result = await response.json()
+    assert result["_type"] == "encrypted"
+    commands = json.loads(decrypt_payload(member["enc_key"], result["data"]))
+    assert {"_type": "cmd", "action": "reportLocation"} in commands
+    cleanup_logs = [r.getMessage() for r in caplog.records
+                    if r.name == hub_module.__name__ and "Cloudhook cleanup failed" in r.getMessage()]
+    assert cleanup_logs and "OSError" in cleanup_logs[-1] and hook not in cleanup_logs[-1]
+    assert (await fl._store.async_load())["pending_cloudhook_deletions"] == [hook]
+    assert (await client.post("/api/webhook/" + member["webhook_id"], json=body)).status == 409
+    failing = False
+    await fl.async_housekeeping()
+    assert not fl.data.get("pending_cloudhook_deletions")
+
+
+async def test_first_location_does_not_hide_retry_storage_failure(hass, monkeypatch, caplog):
     import sys
     from types import SimpleNamespace
 
@@ -434,17 +471,27 @@ async def test_first_location_propagates_other_cloud_cleanup_failures(hass, monk
     hook = "fljoin_" + invite["token"]
     fl.data["known_cloudhooks"] = [hook]
     await fl.async_save()
+    original_save = fl._save
+    failed_delete = False
 
     async def fail_delete(_hass, _hook):
+        nonlocal failed_delete
+        failed_delete = True
         raise OSError("cloud deletion failed")
+
+    async def fail_retry_save():
+        if failed_delete:
+            raise RuntimeError("retry storage failed")
+        await original_save()
 
     cloud = SimpleNamespace(async_is_logged_in=lambda _hass: True, async_delete_cloudhook=fail_delete)
     hass.config.components.add("cloud")
     monkeypatch.setitem(sys.modules, "homeassistant.components.cloud", cloud)
     monkeypatch.setattr("homeassistant.components.cloud", cloud, raising=False)
-    with pytest.raises(OSError, match="cloud deletion failed"):
+    monkeypatch.setattr(fl, "_save", fail_retry_save)
+    with pytest.raises(RuntimeError, match="retry storage failed"):
         await fl._handle_location_hook(hass, member["webhook_id"], _Req(envelope(member["enc_key"], location())))
-    assert (await fl._store.async_load())["pending_cloudhook_deletions"] == [hook]
+    assert "Cloudhook cleanup retry persistence failed: RuntimeError" in caplog.text
 
 
 async def test_findmy_completion_survives_deferred_cloudhook_cleanup(hass, apple, monkeypatch):
@@ -467,6 +514,68 @@ async def test_findmy_completion_survives_deferred_cloudhook_cleanup(hass, apple
     assert member["findmy"]["device"] == "dev-iphone"
     assert link["token"] not in fl.findmy.links
     assert (await fl._store.async_load())["pending_cloudhook_deletions"] == [hook]
+
+
+async def test_findmy_completion_survives_cloud_deletion_failure(hass, apple, monkeypatch, caplog):
+    import sys
+    from types import SimpleNamespace
+
+    fl, member, _ = await phone(hass)
+    link, post, _ = await _sign_up(fl, member["id"])
+    hook = "flfm_" + link["token"]
+    fl.data["known_cloudhooks"] = [hook]
+    await fl.async_save()
+
+    async def fail_delete(_hass, _hook):
+        raise OSError("cloud deletion failed")
+
+    cloud = SimpleNamespace(async_is_logged_in=lambda _hass: True, async_delete_cloudhook=fail_delete)
+    hass.config.components.add("cloud")
+    monkeypatch.setitem(sys.modules, "homeassistant.components.cloud", cloud)
+    monkeypatch.setattr("homeassistant.components.cloud", cloud, raising=False)
+
+    assert (await post(step="signin", apple_id="example@example.invalid", password=APPLE_PW))["state"] == "code"
+    assert (await post(step="code", code="123456"))["state"] == "pick"
+    assert (await post(step="pick", device="dev-iphone"))["state"] == "done"
+    assert member["findmy"]["device"] == "dev-iphone"
+    assert (await fl._store.async_load())["pending_cloudhook_deletions"] == [hook]
+    cleanup_logs = [r.getMessage() for r in caplog.records
+                    if r.name == hub_module.__name__ and "Cloudhook cleanup failed" in r.getMessage()]
+    assert cleanup_logs and "OSError" in cleanup_logs[-1] and hook not in cleanup_logs[-1]
+
+
+async def test_findmy_does_not_hide_retry_storage_failure(hass, apple, monkeypatch, caplog):
+    import sys
+    from types import SimpleNamespace
+
+    fl, member, _ = await phone(hass)
+    link, post, _ = await _sign_up(fl, member["id"])
+    hook = "flfm_" + link["token"]
+    fl.data["known_cloudhooks"] = [hook]
+    await fl.async_save()
+    original_save = fl._save
+    failed_delete = False
+
+    async def fail_delete(_hass, _hook):
+        nonlocal failed_delete
+        failed_delete = True
+        raise OSError("cloud deletion failed")
+
+    async def fail_retry_save():
+        if failed_delete:
+            raise RuntimeError("retry storage failed")
+        await original_save()
+
+    cloud = SimpleNamespace(async_is_logged_in=lambda _hass: True, async_delete_cloudhook=fail_delete)
+    hass.config.components.add("cloud")
+    monkeypatch.setitem(sys.modules, "homeassistant.components.cloud", cloud)
+    monkeypatch.setattr("homeassistant.components.cloud", cloud, raising=False)
+    assert (await post(step="signin", apple_id="example@example.invalid", password=APPLE_PW))["state"] == "code"
+    assert (await post(step="code", code="123456"))["state"] == "pick"
+    monkeypatch.setattr(fl, "_save", fail_retry_save)
+    assert (await post(step="pick", device="dev-iphone"))["state"] == "error"
+    assert failed_delete
+    assert "Cloudhook cleanup retry persistence failed: RuntimeError" in caplog.text
 
 
 async def test_expired_cloudhooks_are_queued_at_startup(hass, monkeypatch):
