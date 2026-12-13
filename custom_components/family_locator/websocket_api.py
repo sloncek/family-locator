@@ -324,21 +324,26 @@ async def ws_set_source(hass: HomeAssistant, connection, msg: dict[str, Any]) ->
 
 async def _set_source_checked(fl, mid: str, src: str, member: dict[str, Any]) -> tuple[str, str] | None:
     async with lifecycle.member_lock(fl, mid):
-        if fl.members.get(mid) is not member:
-            return "not_found", "Unknown member"
-        if src == SOURCE_FINDMY:
-            if not (member.get("findmy") or {}).get("state") == "ok":
-                return "findmy_not_set_up", "Send them a Find My setup link first"
-        elif src != SOURCE_OWNTRACKS:
-            cand = {c["id"]: c for c in fl.source_candidates(mid)}
-            if src not in cand:
-                return "bad_source", "That tracker isn't one of this person's trackers"
-            if cand[src].get("in_use_by"):
-                return "source_in_use", "That tracker already locates someone else"
-        try:
-            await lifecycle.async_finish(fl._async_set_source_locked(mid, src))
-        except SourceInUse:
+        return await lifecycle.async_finish(_set_source_checked_locked(fl, mid, src, member))
+
+
+async def _set_source_checked_locked(fl, mid: str, src: str, member: dict[str, Any]) -> tuple[str, str] | None:
+    if fl.members.get(mid) is not member:
+        return "not_found", "Unknown member"
+    if src == SOURCE_FINDMY:
+        if not (member.get("findmy") or {}).get("state") == "ok":
+            return "findmy_not_set_up", "Send them a Find My setup link first"
+    elif src != SOURCE_OWNTRACKS:
+        cand = {c["id"]: c for c in fl.source_candidates(mid)}
+        if src not in cand:
+            return "bad_source", "That tracker isn't one of this person's trackers"
+        if cand[src].get("in_use_by"):
             return "source_in_use", "That tracker already locates someone else"
+    try:
+        # Validation and the synchronous portion of assignment must share an event-loop turn.
+        await fl._async_set_source_locked(mid, src)
+    except SourceInUse:
+        return "source_in_use", "That tracker already locates someone else"
     return None
 
 

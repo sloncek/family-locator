@@ -224,6 +224,39 @@ async def test_add_rechecks_tracker_after_person_changes(hass, hass_ws_client, h
     assert registry.async_get_device_by_identifier((DOMAIN, "nana"), fl.entry.entry_id).id == existing_device.id
 
 
+@pytest.mark.parametrize("operation", ["set", "add"])
+async def test_tracker_removed_before_shielded_assignment_is_rejected(
+    hass, hass_ws_client, hass_admin_user, monkeypatch, operation,
+):
+    fl = await _setup(hass)
+    _google(hass, GOOGLE, 41.40, -82.20)
+    hass.states.async_set("person.nana", "not_home", {"device_trackers": [GOOGLE]})
+    if operation == "set":
+        await fl.async_add_member("Nana", person="person.nana")
+    ws = await _ws(hass, hass_ws_client, hass_admin_user)
+    original_finish = lifecycle.async_finish
+    removals = []
+
+    def remove_tracker():
+        hass.states.async_set("person.nana", "not_home", {"device_trackers": []})
+        removals.append(True)
+
+    async def interleave(awaitable):
+        if awaitable.cr_code.co_name in ("_async_set_source_locked", "_set_source_checked_locked"):
+            asyncio.get_running_loop().call_soon(remove_tracker)
+        return await original_finish(awaitable)
+
+    monkeypatch.setattr(lifecycle, "async_finish", interleave)
+    if operation == "set":
+        result = await _call(ws, type="family_locator/set_source", member="nana", source=GOOGLE)
+    else:
+        result = await _call(ws, type="family_locator/add", name="Nana", person="person.nana", source=GOOGLE)
+    assert removals == [True]
+    assert not result["success"] and result["error"]["code"] == "bad_source"
+    assert "nana" not in fl.members or fl.source_of(fl.members["nana"]) == SOURCE_OWNTRACKS
+    assert await hass.async_add_executor_job(fl.db.track, "nana", 0, int(time.time()) + 60) == []
+
+
 async def test_only_admins_change_sources(hass, hass_ws_client):
     fl = await _setup(hass)
     hass.states.async_set("person.nana", "not_home", {"device_trackers": [GOOGLE]})
