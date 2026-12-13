@@ -112,6 +112,29 @@ def can_watch(fl: FamilyLocator, user: User | None, mid: str) -> bool:
     return perms_for(fl, user)["live"] and can_see(fl, user, mid)
 
 
+async def async_phone_user(fl: FamilyLocator, member: dict[str, Any]) -> User | None:
+    """Return the active, uniquely linked Home Assistant user for a member."""
+    person = member.get("person")
+    if not person:
+        return None
+    state = fl.hass.states.get(person)
+    user_id = state.attributes.get("user_id") if state else None
+    if not user_id:
+        return None
+    user = await fl.hass.auth.async_get_user(user_id)
+    if not user or not user.is_active:
+        return None
+    return user
+
+
+async def async_can_receive(fl: FamilyLocator, recipient: dict[str, Any], subject_mid: str) -> bool:
+    """Whether a member's connected phone login may receive subject notifications."""
+    user = await async_phone_user(fl, recipient)
+    if user is None:
+        return False
+    return can_see(fl, user, subject_mid)
+
+
 async def async_list_logins(fl: FamilyLocator) -> list[dict[str, Any]]:
     """Every login a person could use, with what it's allowed to do. For the admin's Permissions screen."""
     people: dict[str, list[str]] = {}

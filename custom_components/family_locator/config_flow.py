@@ -40,7 +40,7 @@ def remote_access(hass: HomeAssistant) -> str | None:
     return url
 
 
-REMOTE_ACCESS_GUIDE = "https://github.com/hurrell87/family-locator/blob/main/docs/remote-access.md"
+REMOTE_ACCESS_GUIDE = "https://github.com/sloncek/family-locator/blob/main/docs/remote-access.md"
 
 
 class FamilyLocatorConfigFlow(ConfigFlow, domain=DOMAIN):

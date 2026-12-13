@@ -82,6 +82,7 @@ from .i18n import from_accept_language
 from .page import render_page
 from .validation import valid_point
 from .http_security import SETUP_HEADERS, read_json_limited
+from . import lifecycle
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -613,6 +614,10 @@ class FamilyLocator:
         return {"token": token, "url": f"{url}#k={m['enc_key']}", "expires": inv["expires"], "member": mid}
 
     async def _rotate_phone(self, mid: str) -> None:
+        async with lifecycle.member_lock(self, mid):
+            await lifecycle.async_finish(self._rotate_phone_locked(mid))
+
+    async def _rotate_phone_locked(self, mid: str) -> None:
         m = self.members[mid]
         webhook.async_unregister(self.hass, m["webhook_id"])
         await self._delete_cloudhook(m["webhook_id"])
@@ -706,13 +711,20 @@ class FamilyLocator:
             "ignoreStaleLocations": 0,
             "ignoreInaccurateLocations": 0,
             "downgrade": 0,
-            "waypoints": self._waypoints(),
+            "waypoints": [],
             **SIGNIFICANT_CFG,
         }
         return cfg
 
     # ---------- incoming locations ----------
     async def _handle_location_hook(self, hass: HomeAssistant, webhook_id: str, request: web.Request) -> web.Response:
+        mid = next((k for k, m in self.members.items() if m["webhook_id"] == webhook_id), None)
+        if mid is None:
+            return web.json_response([])
+        async with lifecycle.member_lock(self, mid):
+            return await lifecycle.async_finish(self._handle_location_locked(hass, webhook_id, request))
+
+    async def _handle_location_locked(self, hass: HomeAssistant, webhook_id: str, request: web.Request) -> web.Response:
         mid = next((k for k, m in self.members.items() if m["webhook_id"] == webhook_id), None)
         if mid is None:
             return web.json_response([])

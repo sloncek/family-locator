@@ -87,7 +87,7 @@ GPS is only as good as the phone's view of the sky. Inside buildings, a location
 ### With HACS (recommended)
 
 1. In HACS, open the ⋮ menu → **Custom repositories**.
-2. Add `https://github.com/hurrell87/family-locator` with type **Integration**.
+2. Add `https://github.com/sloncek/family-locator` with type **Integration**.
 3. Search for **Family Locator**, install it, then **restart Home Assistant**.
 4. Go to **Settings → Devices & services → Add integration → Family Locator**.
 
@@ -287,13 +287,17 @@ The map library (MapLibre) ships with the integration. The map uses free public 
 
 ## License
 
-[MIT](LICENSE). Free to use, change and share.
+This fork remains released under the [MIT License](LICENSE), including the original copyright
+notice for hurrell87. Family Locator was created by
+[hurrell87/family-locator](https://github.com/hurrell87/family-locator). This repository at
+`sloncek/family-locator` contains fork modifications and hardening changes; upstream attribution
+and license notices are preserved.
 
 ---
 
 ## Support this project
 
-Family Locator is free and always will be. **If you'd like to support this project, that would be wonderful.** If not, I'd still love to hear how it works for you, and please let me know if you have any problems by opening an [issue](https://github.com/hurrell87/family-locator/issues). Thank you! 🙏
+Family Locator is free and always will be. **If you'd like to support this project, that would be wonderful.** If not, I'd still love to hear how it works for you, and please let me know if you have any problems by opening an [issue](https://github.com/sloncek/family-locator/issues). Thank you! 🙏
 
 <p align="center">
   <a href="https://www.paypal.me/sjock2006"><img src="https://img.shields.io/badge/Support%20on-PayPal-00457C?style=for-the-badge&logo=paypal&logoColor=white" alt="Support on PayPal"></a>

@@ -15,10 +15,10 @@
     "person",
     "webhook"
   ],
-  "documentation": "https://github.com/hurrell87/family-locator",
+  "documentation": "https://github.com/sloncek/family-locator",
   "integration_type": "service",
   "iot_class": "cloud_push",
-  "issue_tracker": "https://github.com/hurrell87/family-locator/issues",
+  "issue_tracker": "https://github.com/sloncek/family-locator/issues",
   "requirements": [
     "pynacl>=1.6.2",
     "pyicloud>=2.6.4"

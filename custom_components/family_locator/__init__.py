@@ -28,8 +28,8 @@ CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 # The map card ships inside the integration and loads on every dashboard by itself:
 # no manual dashboard resource needed. Bump CARD_VERSION when the card changes so browsers reload it.
 CARD_URL = "/family_locator_static/family-locator.js"
-CARD_VERSION = "2.16.0"
-# The map library (MapLibre GL 4.7.1, BSD-3 licence) ships with the integration instead of coming from a CDN.
+CARD_VERSION = "2.17.0"
+# The map library (MapLibre GL 6.4.1, BSD-3 licence) ships with the integration instead of coming from a CDN.
 # The card asks for it with its version in the URL, so browsers may cache these files for a long time.
 FRONTEND = Path(__file__).parent / "frontend"
 
@@ -38,7 +38,9 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
     async_register_websocket(hass)
     await hass.http.async_register_static_paths([
         StaticPathConfig(CARD_URL, str(FRONTEND / "family-locator.js"), False),
-        StaticPathConfig("/family_locator_static/maplibre-gl.js", str(FRONTEND / "maplibre-gl.js"), True),
+        StaticPathConfig("/family_locator_static/maplibre-gl.mjs", str(FRONTEND / "maplibre-gl.mjs"), False),
+        StaticPathConfig("/family_locator_static/maplibre-gl-shared.mjs", str(FRONTEND / "maplibre-gl-shared.mjs"), False),
+        StaticPathConfig("/family_locator_static/maplibre-gl-worker.mjs", str(FRONTEND / "maplibre-gl-worker.mjs"), False),
         StaticPathConfig("/family_locator_static/maplibre-gl.css", str(FRONTEND / "maplibre-gl.css"), True),
         # Card translations, asked for with the card version in the URL.
         StaticPathConfig("/family_locator_static/i18n", str(FRONTEND / "i18n"), True),

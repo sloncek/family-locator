@@ -25,11 +25,12 @@ from homeassistant.components import webhook
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 
-from . import findmy as fm
+from . import access, findmy as fm
 from .const import DOMAIN, SIGNAL_MEMBER_UPDATED, SOURCE_FINDMY, SOURCE_OWNTRACKS
 from .i18n import from_accept_language, tr
 from .page import render_findmy_page
 from .http_security import SETUP_HEADERS, read_json_limited
+from . import lifecycle
 
 if TYPE_CHECKING:
     from .hub import FamilyLocator
@@ -263,6 +264,10 @@ class FindMyService:
         return {"state": "pick", "devices": [{"id": d["id"], "name": d["name"], "model": d["model"]} for d in devs]}
 
     async def _step_pick(self, token, link, mid, body, lang) -> dict[str, Any]:
+        async with lifecycle.member_lock(self.fl, mid):
+            return await lifecycle.async_finish(self._step_pick_locked(token, link, mid, body, lang))
+
+    async def _step_pick_locked(self, token, link, mid, body, lang) -> dict[str, Any]:
         pend = self._pending.get(token)
         if not pend or "devices" not in pend:
             return {"state": "signin", "msg": tr("Sign in again.", lang)}
@@ -290,6 +295,10 @@ class FindMyService:
 
     # ---------- admin actions ----------
     async def async_stop(self, mid: str) -> None:
+        async with lifecycle.member_lock(self.fl, mid):
+            await lifecycle.async_finish(self._async_stop_locked(mid))
+
+    async def _async_stop_locked(self, mid: str) -> None:
         m = self.fl.members[mid]
         m.pop("findmy", None)
         self._api.pop(mid, None)
@@ -425,8 +434,13 @@ class FindMyService:
                          tr("OwnTracks stopped at {time}, so your family sees a less exact location. Tap to open OwnTracks.", time=since),
                          {"url": "owntracks:///", "clickAction": "owntracks:///", "tag": f"fl_ot_{mid}"})
             return
+        self.hass.async_create_task(self._notify_stopped_admins(mid, first, since))
+
+    async def _notify_stopped_admins(self, mid: str, first: str, since: str) -> None:
         for oid, o in self.fl.members.items():
             if oid == mid or o.get("kid"):
+                continue
+            if not await access.async_can_receive(self.fl, o, mid):
                 continue
             svc = self.fl._companion(o)[0]
             if svc:
@@ -437,8 +451,13 @@ class FindMyService:
     def _tell_admins_reauth(self, mid: str) -> None:
         m = self.fl.members[mid]
         first = m["name"].split(" ")[0]
+        self.hass.async_create_task(self._notify_reauth_admins(mid, first))
+
+    async def _notify_reauth_admins(self, mid: str, first: str) -> None:
         for oid, o in self.fl.members.items():
             if o.get("kid"):
+                continue
+            if not await access.async_can_receive(self.fl, o, mid):
                 continue
             svc = self.fl._companion(o)[0]
             if svc:

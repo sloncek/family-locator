@@ -1,10 +1,10 @@
-// Family Locator card v2.16.0  https://github.com/hurrell87/family-locator
+// Family Locator card v2.17.0  https://github.com/sloncek/family-locator
 // custom:people-map-card -> live family map (Map / Satellite / 3D), trips, alerts, saved places, phones
 (() => {
-  const ML_VER = '4.7.1';
-  const CARD_VER = '2.16.0';
+  const ML_VER = '6.4.1';
+  const CARD_VER = '2.17.0';
   // Served by the integration itself (no CDN): works without internet access to unpkg and can't be swapped out.
-  const ML_JS = `/family_locator_static/maplibre-gl.js?v=${ML_VER}`;
+  const ML_JS = `/family_locator_static/maplibre-gl.mjs?v=${ML_VER}`;
   const ML_CSS = `/family_locator_static/maplibre-gl.css?v=${ML_VER}`;
   const COLORS = ['#4fd1ff', '#ff6bd6', '#ffb020', '#3ddc84', '#a78bfa', '#ff7a59', '#f9f871'];
   const EMPTY = { type: 'FeatureCollection', features: [] };
@@ -14,7 +14,7 @@
   const SRC_EN = { owntracks: 'OwnTracks', findmy: 'iPhone Find My', google: 'Google Maps', app: 'Home Assistant app', other: 'Other tracker' };
   const SRC = new Proxy(SRC_EN, { get: (o, k) => (o[k] == null ? undefined : tr(o[k])) });
   const SRC_ICON = { owntracks: 'mdi:lock', findmy: 'mdi:apple', google: 'mdi:google-maps', app: 'mdi:home-assistant', other: 'mdi:crosshairs-gps' };
-  const GMAPS_GUIDE = 'https://github.com/hurrell87/family-locator/blob/main/docs/google-maps.md';
+  const GMAPS_GUIDE = 'https://github.com/sloncek/family-locator/blob/main/docs/google-maps.md';
 
   // Translations: the English text is the key; other languages are loaded from i18n/<code>.json.
   // Placeholders like {name} are filled in after translating. Missing phrases fall back to English.
@@ -157,14 +157,9 @@
   function loadMapLibre() {
     if (window.maplibregl) return Promise.resolve(window.maplibregl);
     if (mlPromise) return mlPromise;
-    mlPromise = new Promise((res, rej) => {
-      const s = document.createElement('script');
-      s.src = ML_JS;
-      s.async = true;
-      s.onload = () => (window.maplibregl ? res(window.maplibregl) : rej(new Error('map library missing')));
-      s.onerror = () => { mlPromise = null; rej(new Error('could not download the map library')); };
-      document.head.appendChild(s);
-    });
+    mlPromise = import(ML_JS)
+      .then((m) => (window.maplibregl = m.default || m))
+      .catch((err) => { mlPromise = null; throw err; });
     return mlPromise;
   }
 
