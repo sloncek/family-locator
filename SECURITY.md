@@ -55,10 +55,12 @@ Enable them explicitly in integration options if desired. When enabled:
 | Esri, OpenFreeMap | Viewed map area and browser/network metadata |
 | OpenStreetMap Nominatim | Coordinates or address-search text |
 | OSRM public services | Trip coordinates and matching timestamps, or current and home coordinates |
-| HA mobile push services | Notification content, including location links in crash alerts |
+| HA mobile push services | Authorized crash-alert text; other configured alert text may include the relevant zone or member |
 
 Push notifications, Apple Find My, Google Maps and other HA integrations have their own network
 traffic independently of the public-map option. MapLibre code is served locally, not from a CDN.
+Global Home Assistant crash events and persistent notifications contain no member, location, speed,
+time or incident reason. Detailed crash text is sent only to currently authorized mobile recipients.
 
 ## Apple Find My
 

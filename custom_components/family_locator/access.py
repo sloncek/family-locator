@@ -117,14 +117,33 @@ async def async_phone_user(fl: FamilyLocator, member: dict[str, Any]) -> User | 
     person = member.get("person")
     if not person:
         return None
+    if sum(m.get("person") == person for m in fl.members.values()) != 1:
+        return None
     state = fl.hass.states.get(person)
     user_id = state.attributes.get("user_id") if state else None
     if not user_id:
+        return None
+    if sum(
+        st.attributes.get("user_id") == user_id
+        for st in fl.hass.states.async_all("person")
+    ) != 1:
         return None
     user = await fl.hass.auth.async_get_user(user_id)
     if not user or not user.is_active:
         return None
     return user
+
+
+async def async_member_for_user(fl: FamilyLocator, user_id: str | None) -> tuple[str, User] | None:
+    """Resolve a login only when it is uniquely linked to one active Family Locator member."""
+    if not user_id:
+        return None
+    matches = []
+    for mid, member in list(fl.members.items()):
+        user = await async_phone_user(fl, member)
+        if fl.members.get(mid) is member and user and user.id == user_id:
+            matches.append((mid, user))
+    return matches[0] if len(matches) == 1 else None
 
 
 async def async_can_receive(fl: FamilyLocator, recipient: dict[str, Any], subject_mid: str) -> bool:

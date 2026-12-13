@@ -2,7 +2,7 @@
 
 # Family Locator for Home Assistant
 
-**A private family locator that runs on your own Home Assistant.** See where everyone is, follow a drive live, look back at trips, get alerts when someone arrives or leaves, and get an "Are you OK?" check after a sudden stop. Your family's locations are end-to-end encrypted and stored only in your home. There's no Family Locator company, account or subscription.
+**A family locator that runs on your own Home Assistant.** See where everyone is, follow a drive live, look back at trips, get alerts when someone arrives or leaves, and get an "Are you OK?" check after a sudden stop. OwnTracks reports are encrypted on the phone before they reach Home Assistant. Find My and other Home Assistant tracker sources follow their own privacy and encryption models. There's no Family Locator company, account or subscription.
 
 Free and open source. Works with **iPhone and Android** through the free [OwnTracks](https://owntracks.org) app.
 
@@ -27,7 +27,7 @@ Free and open source. Works with **iPhone and Android** through the free [OwnTra
 | 📶 **No-signal gaps filled in** | The phone saves its path while it has no signal and sends it later. The map draws that stretch as a dotted line. |
 | 🪫 **"No signal" vs "Phone dead"** | If a phone goes quiet, Family Locator checks on it. It tells you whether the phone lost signal or the battery died, using the last battery reading. |
 | 🔔 **Smart alerts** | "Tell me when Mia gets home", "when Grandma leaves her house", or "if Leo isn't at school by 8:00 on weekdays". Alerts skip weeks when that person is somewhere else. |
-| 🆘 **Crash check** | After a sudden stop from driving speed, the phone sounds an alarm and asks "Are you OK?". If nobody answers in 60 seconds, the family is alerted with the location. |
+| 🆘 **Crash check** | After a sudden stop from driving speed, the phone sounds an alarm and asks "Are you OK?". If nobody answers in 60 seconds, family members whose active HA login is allowed to see them are alerted. |
 | 👶 **Kid accounts** | Kids are tracked but can't change settings or receive the parents' safety alerts. |
 | 🔐 **Permissions per login** | Choose who each login can see, whether they see trip history, and whether they can follow someone live. |
 | 🔗 **2-minute setup** | Send a one-time link. They install OwnTracks and tap Connect. |
@@ -46,9 +46,9 @@ Free and open source. Works with **iPhone and Android** through the free [OwnTra
 
 ## How private is it?
 
-- **Your location history is stored only on your own Home Assistant**, in a small database in your config folder. It's deleted automatically after 90 days (you can change that).
-- **End-to-end encryption.** Each location is encrypted on the phone (libsodium secretbox, XSalsa20-Poly1305) before it leaves. The relay in the middle (Home Assistant Cloud or Cloudflare) only passes along scrambled data it can't read.
-- **The key never goes through a server.** It travels in the part of the setup link after `#`, which browsers never send anywhere. Every new setup link gets a new key.
+- **OwnTracks history is stored in your Home Assistant database**, in a small database in your config folder. It's deleted automatically after 90 days (you can change that). Current locations are also exposed as Home Assistant entities and may be recorded by Home Assistant Recorder; backups can contain the integration's database and stored sessions.
+- **OwnTracks end-to-end encryption.** Each OwnTracks location is encrypted on the phone (libsodium secretbox, XSalsa20-Poly1305) before it leaves. The relay in the middle (Home Assistant Cloud or Cloudflare) only passes along scrambled data it can't read.
+- **Treat setup links as bearer secrets.** The key is placed after `#` in the invite URL, so the browser does not send the fragment when it requests the setup page. The authenticated Home Assistant admin API does return the complete invite URL to the administrator; use a trusted connection and share it only with the intended person. Every new setup link gets a new key.
 - **No downgrades.** Once a phone sends encrypted data, unencrypted messages in its name are refused.
 - **Each phone has its own secret address.** Setup links work once and expire after 24 hours. "New phone" cuts off the old phone instantly.
 - **No router ports to open.** Phones reach your home over HTTPS through Home Assistant Cloud or a Cloudflare Tunnel.
@@ -154,7 +154,9 @@ Got a new phone? Tap **New phone** next to the person and send them the fresh li
 OwnTracks stops if someone swipes it closed. Tick **Also use Find My as a backup (iPhone)** when adding them (or
 Phones → the person → **Add Find My backup**): they sign in to their own Apple Account on their setup link, and if
 OwnTracks ever stops, Find My keeps them on the map and they're reminded to open it. You never see their Apple
-password. Details and trade-offs: **[docs/find-my.md](docs/find-my.md)**.
+password in the normal setup flow. It passes through Home Assistant for sign-in, so the administrator
+and any HTTPS-terminating proxy must be trusted with it. Details and trade-offs:
+**[docs/find-my.md](docs/find-my.md)**.
 
 ### Someone who won't install OwnTracks
 

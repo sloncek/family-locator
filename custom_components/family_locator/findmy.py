@@ -1,9 +1,11 @@
 """Locating an iPhone through Apple's Find My, signed in by its owner.
 
-Each person signs in to their own Apple account on their setup page. The password is used once, to
-sign in, and is never stored or logged: Family Locator keeps only the session Apple hands back (in
-.storage/family_locator_findmy/<person>), which lets it ask Find My where the chosen iPhone is. When
-Apple ends that session, the person signs in again themselves.
+Each person signs in to their own Apple account on their setup page. The password passes through
+Home Assistant for sign-in; the integration does not intentionally persist or log it. The Home
+Assistant process cannot guarantee secure memory erasure. Family Locator keeps the session Apple
+hands back (in .storage/family_locator_findmy/<person>), which is account-scoped even though the
+integration requests locations for the chosen iPhone. When Apple ends that session, the person
+signs in again themselves.
 
 This uses pyicloud, the same library as Home Assistant's own Apple iCloud integration, and follows
 the same sign-in steps. Everything here blocks, so call it from the executor.
@@ -58,7 +60,9 @@ def folder_for(base: str, mid: str) -> str:
 
 def forget(base: str, mid: str) -> None:
     """Delete the saved Apple session for this person."""
-    shutil.rmtree(Path(base) / mid, ignore_errors=True)
+    path = Path(base) / mid
+    if path.exists():
+        shutil.rmtree(path)
 
 
 def sign_in(apple_id: str, password: str, folder: str) -> tuple[Any, bool]:

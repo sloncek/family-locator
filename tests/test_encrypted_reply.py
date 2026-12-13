@@ -52,12 +52,16 @@ async def test_encrypted_reply_is_a_single_object_with_friends_inside(hass, hass
     fl = await _setup(hass)
     ann = await fl.async_add_member("EncAnn")
     bo = await fl.async_add_member("EncBo")
+    hass.states.async_set("zone.family", "0", {
+        "latitude": 41.5, "longitude": -82.5, "radius": 120, "friendly_name": "Family home",
+    })
     now = int(time.time())
     await fl._add_point(bo["id"], {"lat": 41.0, "lon": -82.0, "tst": now})
 
     hass.states.async_set("person.encann", "home", {"user_id": hass_admin_user.id})
     ann["person"] = "person.encann"
     await fl.async_create_invite(ann["id"])
+    assert fl.owntracks_config(ann, "https://family.example.com/hook")["waypoints"] == []
     key = fl.members[ann["id"]]["enc_key"]
     loc = [{"_type": "location", "lat": 41.1, "lon": -82.1, "tst": now}]
     body = [{"_type": "encrypted", "data": encrypt_payload(key, json.dumps(loc))}]
@@ -68,7 +72,10 @@ async def test_encrypted_reply_is_a_single_object_with_friends_inside(hass, hass
     assert reply["_type"] == "encrypted"
     inner = json.loads(decrypt_payload(key, reply["data"]))
     assert {m["_type"] for m in inner} >= {"card", "location"}
-    assert all(m.get("tid") for m in inner)
+    waypoint = next(m for m in inner if m["_type"] == "waypoint" and m["desc"] == "Family home")
+    assert waypoint["desc"] == "Family home"
+    assert (waypoint["lat"], waypoint["lon"]) == (41.5, -82.5)
+    assert all(m.get("tid") for m in inner if m["_type"] in ("card", "location"))
 
 
 async def test_unencrypted_request_is_rejected(hass):

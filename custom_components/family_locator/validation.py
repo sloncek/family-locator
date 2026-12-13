@@ -8,6 +8,8 @@ from typing import Any
 
 def valid_point(msg: dict[str, Any], retention_days: int) -> bool:
     try:
+        if isinstance(msg.get("tst"), bool) or not isinstance(msg.get("tst"), int):
+            return False
         for key in ("lat", "lon", "tst"):
             if isinstance(msg.get(key), bool):
                 return False

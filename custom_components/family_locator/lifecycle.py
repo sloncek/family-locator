@@ -13,7 +13,7 @@ _member_locks: defaultdict[object, dict[str, asyncio.Lock]] = defaultdict(dict)
 
 
 def member_lock(owner: object, mid: str) -> asyncio.Lock:
-    """Return the re-entrant owner/member lock for this Home Assistant loop."""
+    """Return the owner/member lock for this Home Assistant loop."""
     return _member_locks[owner].setdefault(mid, asyncio.Lock())
 
 

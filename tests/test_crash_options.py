@@ -10,7 +10,7 @@ from homeassistant.core import Context, Event, HomeAssistant
 from homeassistant.setup import async_setup_component
 
 from custom_components.family_locator.const import CONF_CRASH_CHECK, DOMAIN
-from custom_components.family_locator.safety import ACTION_ACK
+from custom_components.family_locator.safety import ACTION_ACK, EVENT
 
 
 async def _setup(hass: HomeAssistant, **options):
@@ -62,6 +62,14 @@ async def test_got_it_clears_the_alert_and_tells_the_family(hass):
     mom = await hass.auth.async_create_user("Mom")
     hass.states.async_set("person.mom", "home", {"user_id": mom.id})
     fl.members["mom"]["person"] = "person.mom"
+    dad = await hass.auth.async_create_user("Dad")
+    hass.states.async_set("person.dad", "home", {"user_id": dad.id})
+    fl.members["dad"]["person"] = "person.dad"
+    fl.data["access"][mom.id] = {
+        "see": ["device_tracker.family_locator_dad"],
+        "history": "own",
+        "live": False,
+    }
 
     def tap(user_id):
         fl.safety._on_action(Event("mobile_app_notification_action", {"action": ACTION_ACK + "dad:test-nonce"},
@@ -82,3 +90,36 @@ async def test_got_it_clears_the_alert_and_tells_the_family(hass):
     tap(None)
     await hass.async_block_till_done()
     assert all(s[2] == "clear_notification" for s in sent)
+
+
+async def test_global_crash_channels_omit_member_and_incident_details(hass, monkeypatch):
+    assert await async_setup_component(hass, "persistent_notification", {})
+    fl = await _setup(hass)
+    member = await fl.async_add_member("Private Name")
+    events = []
+    notifications = []
+    registry = type(hass.services)
+    original_call = registry.async_call
+
+    async def capture_call(self, domain, service, service_data=None, *args, **kwargs):
+        if domain == "persistent_notification":
+            notifications.append(dict(service_data or {}))
+        return await original_call(self, domain, service, service_data, *args, **kwargs)
+
+    monkeypatch.setattr(registry, "async_call", capture_call)
+    hass.bus.async_listen(EVENT, lambda event: events.append(event.data))
+    fl.safety._companion = lambda _member: (None, None, None, None)
+    case = {
+        "stage": "asked", "t": time.time(), "lat": 46.05, "lon": 14.5,
+        "from_mph": 67, "g": 0, "test": False,
+    }
+
+    fl.safety._alert(member["id"], case, "asked for help")
+    await hass.async_block_till_done()
+
+    assert len(notifications) == 1
+    global_content = repr(notifications + events)
+    for sensitive in ("Private Name", "67", "asked for help", "46.05", "14.5"):
+        assert sensitive not in global_content
+    assert events == [{"test": False}]
+    assert case["notification_id"] != f"fl_crash_{member['id']}"
