@@ -12,7 +12,7 @@ from homeassistant.core import HomeAssistant, callback
 
 from . import access, lifecycle
 from .const import DOMAIN, INVITE_HOURS, SOURCE_FINDMY, SOURCE_OWNTRACKS, WATCH_DEFAULT_MINUTES
-from .hub import SourceInUse
+from .hub import MemberAddRollback, SourceInUse
 
 
 def _fl(hass: HomeAssistant):
@@ -123,8 +123,9 @@ async def _add_member(fl, connection, msg: dict[str, Any]) -> None:
     invite_prepared = await fl.async_prepare_invite(msg["findmy_backup"]) if src == SOURCE_OWNTRACKS else None
     findmy_prepared = await fl.findmy.async_prepare_link() if src == SOURCE_FINDMY else None
     m = None
+    rollback = MemberAddRollback()
     try:
-        m = await fl.async_add_member(msg["name"], msg["kid"], msg.get("person"))
+        m = await fl.async_add_member(msg["name"], msg["kid"], msg.get("person"), rollback)
         if src == SOURCE_OWNTRACKS:
             inv = await fl.async_create_invite(m["id"], msg["hours"], findmy_backup=msg["findmy_backup"],
                                                prepared=invite_prepared)
@@ -135,18 +136,24 @@ async def _add_member(fl, connection, msg: dict[str, Any]) -> None:
             return connection.send_result(msg["id"], {"member": fl.member_info(m["id"]), "invite": link})
         error = await _set_source_checked(fl, m["id"], src, m)
         if error:
-            await fl.async_discard_new_member(m["id"], m, None, None)
+            await fl.async_discard_new_member(m["id"], m, None, None, rollback)
             return connection.send_error(msg["id"], *error)
-    except Exception:
+    except Exception as err:
         inv_token = invite_prepared[0] if invite_prepared else None
         fm_token = (invite_prepared[2][0] if invite_prepared and invite_prepared[2]
                     else findmy_prepared[0] if findmy_prepared else None)
+        errors: list[Exception] = []
         if m is not None:
-            await fl.async_discard_new_member(m["id"], m, inv_token, fm_token)
-        if inv_token:
-            await fl._delete_cloudhook("fljoin_" + inv_token)
-        if fm_token:
-            await fl._delete_cloudhook("flfm_" + fm_token)
+            try:
+                await fl.async_discard_new_member(m["id"], m, inv_token, fm_token, rollback)
+            except Exception as cleanup_err:
+                errors.append(cleanup_err)
+        try:
+            await fl.async_cleanup_prepared(inv_token, fm_token)
+        except Exception as cleanup_err:
+            errors.append(cleanup_err)
+        if errors:
+            raise ExceptionGroup("Member creation and cleanup failed", [err, *errors]) from err
         raise
     connection.send_result(msg["id"], {"member": fl.member_info(m["id"]), "invite": None})
 

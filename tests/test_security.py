@@ -438,6 +438,110 @@ async def test_cloud_delete_does_not_hide_unrelated_value_errors(hass, monkeypat
         await fl._delete_cloudhook("existing")
 
 
+async def test_failed_add_rolls_back_locally_and_retries_failed_cloud_cleanup(hass, hass_ws_client, hass_admin_user, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    fl = await _setup(hass)
+    hooks = set()
+    fail_deletion = True
+    failed_save = False
+    original_save = fl._save
+
+    async def create(_hass, hook):
+        hooks.add(hook)
+        return "https://example.com/" + hook
+
+    async def delete(_hass, hook):
+        if hook.startswith("fljoin_") and fail_deletion:
+            raise OSError("cloud unavailable")
+        hooks.discard(hook)
+
+    async def save_once():
+        nonlocal failed_save
+        if fl.data["invites"] and not failed_save:
+            failed_save = True
+            raise OSError("invitation save failed")
+        await original_save()
+
+    cloud = SimpleNamespace(async_is_logged_in=lambda _hass: True, async_active_subscription=lambda _hass: True,
+                            async_get_or_create_cloudhook=create, async_delete_cloudhook=delete)
+    hass.config.components.add("cloud")
+    monkeypatch.setitem(sys.modules, "homeassistant.components.cloud", cloud)
+    monkeypatch.setattr("homeassistant.components.cloud", cloud, raising=False)
+    monkeypatch.setattr(fl, "_save", save_once)
+    refresh = await hass.auth.async_create_refresh_token(hass_admin_user, "https://example.com/app")
+    ws = await hass_ws_client(hass, hass.auth.async_create_access_token(refresh))
+    await ws.send_json_auto_id({"type": "family_locator/add", "name": "New"})
+    assert not (await ws.receive_json())["success"]
+    assert "new" not in fl.members and not fl.data["invites"]
+    assert len(hooks) == 1
+    assert set(fl.data["pending_cloudhook_deletions"]) == hooks
+    stored = await fl._store.async_load()
+    assert "new" not in stored["members"] and set(stored["pending_cloudhook_deletions"]) == hooks
+
+    fail_deletion = False
+    await hass.config_entries.async_unload(fl.entry.entry_id)
+    assert await hass.config_entries.async_setup(fl.entry.entry_id)
+    restored = hass.data[DOMAIN]
+    assert set(restored.data["pending_cloudhook_deletions"]) == hooks
+    cloud.async_is_logged_in = lambda _hass: False
+    await restored.async_housekeeping()
+    assert set(restored.data["pending_cloudhook_deletions"]) == hooks
+    cloud.async_is_logged_in = lambda _hass: True
+    await restored.async_housekeeping()
+    assert not hooks and not restored.data.get("pending_cloudhook_deletions")
+    assert not (await restored._store.async_load()).get("pending_cloudhook_deletions")
+
+
+@pytest.mark.parametrize("operation", ["invite", "invite_backup", "findmy"])
+@pytest.mark.parametrize("fail_new_cleanup", [False, True])
+async def test_failed_reissue_cleans_or_queues_prepared_cloudhooks(hass, monkeypatch, operation, fail_new_cleanup):
+    import sys
+    from types import SimpleNamespace
+
+    fl, member, invite = await phone(hass)
+    link = await fl.findmy.async_create_link(member["id"], "backup")
+    old_hook = ("flfm_" + link["token"] if operation == "findmy" else "fljoin_" + invite["token"])
+    hooks = {old_hook}
+    prepared = set()
+    failing = True
+
+    async def public_url(hook):
+        hooks.add(hook)
+        prepared.add(hook)
+        return "https://example.com/" + hook
+
+    async def delete(_hass, hook):
+        if failing and (hook == old_hook or (fail_new_cleanup and hook in prepared)):
+            raise OSError("cloud unavailable")
+        hooks.discard(hook)
+
+    cloud = SimpleNamespace(async_is_logged_in=lambda _hass: True, async_delete_cloudhook=delete)
+    hass.config.components.add("cloud")
+    monkeypatch.setitem(sys.modules, "homeassistant.components.cloud", cloud)
+    monkeypatch.setattr("homeassistant.components.cloud", cloud, raising=False)
+    monkeypatch.setattr(fl, "async_public_url", public_url)
+    with pytest.raises((OSError, ExceptionGroup)) as caught:
+        if operation == "findmy":
+            await fl.findmy.async_create_link(member["id"], "backup")
+        else:
+            await fl.async_create_invite(member["id"], findmy_backup=operation == "invite_backup")
+    expected = {old_hook} | (prepared if fail_new_cleanup else set())
+    if fail_new_cleanup:
+        import traceback
+
+        assert "".join(traceback.format_exception(caught.value)).count("cloud unavailable") >= 2
+    assert hooks == expected
+    assert set(fl.data["pending_cloudhook_deletions"]) == expected
+    assert set((await fl._store.async_load())["pending_cloudhook_deletions"]) == expected
+    assert member["id"] in fl.members
+
+    failing = False
+    await fl.async_housekeeping()
+    assert not hooks and not fl.data.get("pending_cloudhook_deletions")
+
+
 async def test_resource_limits_preserve_pending_commands(hass):
     fl, m, _ = await phone(hass)
     req = _Req(envelope(m['enc_key'], location()))

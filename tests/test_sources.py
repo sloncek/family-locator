@@ -8,11 +8,13 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from collections import deque
 
 import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from homeassistant.core import Event, HomeAssistant, State
+from homeassistant.helpers import device_registry as dr
 from homeassistant.setup import async_setup_component
 
 from custom_components.family_locator import lifecycle, websocket_api as fl_ws
@@ -192,6 +194,12 @@ async def test_set_source_rechecks_member_under_lock(hass, hass_ws_client, hass_
 
 async def test_add_rechecks_tracker_after_person_changes(hass, hass_ws_client, hass_admin_user, monkeypatch):
     fl = await _setup(hass)
+    registry = dr.async_get(hass)
+    existing_device = registry.async_get_or_create(
+        config_entry_id=fl.entry.entry_id, identifiers={(DOMAIN, "nana")}, name="Existing device",
+    )
+    existing_recent = deque([{"lat": 12.0, "lon": 34.0}], maxlen=200)
+    fl._recent["nana"] = existing_recent
     _google(hass, GOOGLE, 41.40, -82.20)
     hass.states.async_set("person.nana", "not_home", {"device_trackers": [GOOGLE]})
     ws = await _ws(hass, hass_ws_client, hass_admin_user)
@@ -212,6 +220,8 @@ async def test_add_rechecks_tracker_after_person_changes(hass, hass_ws_client, h
     result = await task
     assert not result["success"] and result["error"]["code"] == "bad_source"
     assert "nana" not in fl.members
+    assert fl._recent["nana"] is existing_recent
+    assert registry.async_get_device_by_identifier((DOMAIN, "nana"), fl.entry.entry_id).id == existing_device.id
 
 
 async def test_only_admins_change_sources(hass, hass_ws_client):
