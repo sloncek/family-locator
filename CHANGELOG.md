@@ -77,6 +77,9 @@
 - Crash check and live mode stay OwnTracks-only; other trackers report too seldom for them.
 
 ## 0.3.0
+The permission defaults described in this historical release were superseded in 0.7.0; see the
+[upgrade guide](docs/security-upgrade.md) for current behavior and retained grants.
+
 - **Permissions per login.** Admins can choose who each Home Assistant login sees on the map, whether it sees trip
   history (everyone's, only its own, or none) and whether it can follow someone live. Family Locator checks this
   inside Home Assistant for every request. Logins that existed before this update keep full access; new logins start
