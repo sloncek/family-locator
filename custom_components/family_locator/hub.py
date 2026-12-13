@@ -106,6 +106,10 @@ class SourceInUse(Exception):
     """A tracker is already assigned to another member."""
 
 
+class CloudhookCleanupDeferred(Exception):
+    """Cloudhook cleanup must wait for Home Assistant Cloud."""
+
+
 @dataclass
 class MemberAddRollback:
     recent: deque | None = None
@@ -182,6 +186,7 @@ class FamilyLocator:
                 "access": stored.get("access", {}),
                 "hidden": stored.get("hidden", []),
                 "fm_links": stored.get("fm_links", {}),
+                "known_cloudhooks": stored.get("known_cloudhooks", []),
                 "pending_cloudhook_deletions": stored.get("pending_cloudhook_deletions", []),
             }
         await self.hass.async_add_executor_job(self.db.prune, self.retention_days)
@@ -240,6 +245,8 @@ class FamilyLocator:
         for hook in list(self.data.get("pending_cloudhook_deletions", [])):
             try:
                 await self._delete_cloudhook(hook)
+            except CloudhookCleanupDeferred:
+                _LOGGER.debug("Cloudhook cleanup remains pending until Home Assistant Cloud is available")
             except Exception:  # noqa: BLE001 - keep the persisted retry for the next tick
                 _LOGGER.warning("Cloudhook cleanup failed; it will be retried")
         now = time.time()
@@ -422,41 +429,66 @@ class FamilyLocator:
     # ---------- URLs ----------
     async def async_public_url(self, webhook_id: str) -> str:
         """Public URL for a webhook: Nabu Casa cloudhook, else the external URL."""
+        cloud_url = None
         try:
             from homeassistant.components import cloud  # noqa: PLC0415
 
             if "cloud" in self.hass.config.components and cloud.async_active_subscription(self.hass):
-                return await cloud.async_get_or_create_cloudhook(self.hass, webhook_id)
+                cloud_url = await cloud.async_get_or_create_cloudhook(self.hass, webhook_id)
         except Exception:  # noqa: BLE001
             _LOGGER.debug("Cloudhook not available, using external URL", exc_info=True)
+        if cloud_url is not None:
+            known = self.data.setdefault("known_cloudhooks", [])
+            if webhook_id not in known:
+                known.append(webhook_id)
+                await self._save()
+            return cloud_url
         base = get_url(self.hass, allow_internal=False, allow_ip=False, require_ssl=True, prefer_external=True)
         return f"{base}{webhook.async_generate_path(webhook_id)}"
 
     async def _delete_cloudhook(self, webhook_id: str) -> None:
-        if "cloud" not in self.hass.config.components:
-            return
-        from homeassistant.components import cloud  # noqa: PLC0415
+        cloud = None
+        if "cloud" in self.hass.config.components:
+            from homeassistant.components import cloud as cloud_component  # noqa: PLC0415
 
-        if cloud.async_is_logged_in(self.hass):
+            cloud = cloud_component
+        if cloud is None or not cloud.async_is_logged_in(self.hass):
+            if webhook_id in self.data.get("known_cloudhooks", []):
+                await self._queue_cloudhook_cleanup(webhook_id)
+                raise CloudhookCleanupDeferred("Cloudhook cleanup deferred until Home Assistant Cloud is available")
+            return
+
+        try:
             try:
-                try:
-                    await cloud.async_delete_cloudhook(self.hass, webhook_id)
-                except ValueError as err:
-                    hooks = self.hass.data[cloud.DATA_CLOUD].client.cloudhooks
-                    if str(err) != "Hook is not enabled for the cloud." or webhook_id in hooks:
-                        raise
-            except Exception:
-                pending = self.data.setdefault("pending_cloudhook_deletions", [])
-                if webhook_id not in pending:
-                    pending.append(webhook_id)
-                    await self._save()
-                raise
-            pending = self.data.get("pending_cloudhook_deletions", [])
-            if webhook_id in pending:
-                pending.remove(webhook_id)
-                if not pending:
-                    self.data.pop("pending_cloudhook_deletions", None)
-                await self._save()
+                await cloud.async_delete_cloudhook(self.hass, webhook_id)
+            except ValueError as err:
+                hooks = self.hass.data[cloud.DATA_CLOUD].client.cloudhooks
+                if str(err) != "Hook is not enabled for the cloud." or webhook_id in hooks:
+                    raise
+        except Exception:
+            await self._queue_cloudhook_cleanup(webhook_id)
+            raise
+        changed = False
+        pending = self.data.get("pending_cloudhook_deletions", [])
+        if webhook_id in pending:
+            pending.remove(webhook_id)
+            if not pending:
+                self.data.pop("pending_cloudhook_deletions", None)
+            changed = True
+        known = self.data.get("known_cloudhooks", [])
+        if webhook_id in known:
+            known.remove(webhook_id)
+            if not known:
+                self.data.pop("known_cloudhooks", None)
+            changed = True
+        if changed:
+            await self._save()
+
+    async def _queue_cloudhook_cleanup(self, webhook_id: str) -> None:
+        pending = self.data.setdefault("pending_cloudhook_deletions", [])
+        if webhook_id not in pending:
+            pending.append(webhook_id)
+            await self._save()
 
     # ---------- where each person's location comes from ----------
     # Idea and approach from Family Map by woody4165 (github.com/VicB3C/family-map), a project derived
@@ -719,8 +751,8 @@ class FamilyLocator:
 
     async def async_prepare_invite(self, findmy_backup: bool = False) -> tuple[str, str, tuple[str, str] | None]:
         token = secrets.token_urlsafe(18)
-        url = await self.async_public_url(_invite_hook_id(token))
         try:
+            url = await self.async_public_url(_invite_hook_id(token))
             findmy = await self.findmy.async_prepare_link() if findmy_backup and self.findmy else None
         except Exception as err:
             try:

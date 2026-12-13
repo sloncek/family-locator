@@ -415,7 +415,10 @@ async def test_cloud_add_handles_missing_hook_and_rolls_back_preflight(
     else:
         assert result["success"]
         assert any(not hook.startswith("fljoin_") for hook in deleted)
-        assert "fljoin_" + result["result"]["invite"]["token"] in client.cloudhooks
+        hook = "fljoin_" + result["result"]["invite"]["token"]
+        assert hook in client.cloudhooks and hook in fl.data["known_cloudhooks"]
+        await fl.async_housekeeping()
+        assert hook in client.cloudhooks and not fl.data.get("pending_cloudhook_deletions")
 
 
 @pytest.mark.parametrize("message", ["unrelated failure", "Hook is not enabled for the cloud."])
@@ -492,6 +495,135 @@ async def test_failed_add_rolls_back_locally_and_retries_failed_cloud_cleanup(ha
     await restored.async_housekeeping()
     assert not hooks and not restored.data.get("pending_cloudhook_deletions")
     assert not (await restored._store.async_load()).get("pending_cloudhook_deletions")
+
+
+@pytest.mark.parametrize("disconnect", ["logout", "unloaded"])
+async def test_created_cloudhook_queued_if_cloud_becomes_unavailable(
+    hass, hass_ws_client, hass_admin_user, monkeypatch, disconnect,
+):
+    import sys
+    from types import SimpleNamespace
+
+    fl = await _setup(hass)
+    state = {"logged_in": True, "failed_save": False}
+    hooks = set()
+    original_save = fl._save
+
+    async def create(_hass, hook):
+        hooks.add(hook)
+        return "https://example.com/" + hook
+
+    async def delete(_hass, hook):
+        hooks.discard(hook)
+
+    async def fail_after_preflight():
+        if fl.data["invites"] and not state["failed_save"]:
+            state["failed_save"] = True
+            if disconnect == "logout":
+                state["logged_in"] = False
+            else:
+                hass.config.components.remove("cloud")
+            raise OSError("invitation save failed")
+        await original_save()
+
+    cloud = SimpleNamespace(async_is_logged_in=lambda _hass: state["logged_in"],
+                            async_active_subscription=lambda _hass: state["logged_in"],
+                            async_get_or_create_cloudhook=create, async_delete_cloudhook=delete)
+    hass.config.components.add("cloud")
+    monkeypatch.setitem(sys.modules, "homeassistant.components.cloud", cloud)
+    monkeypatch.setattr("homeassistant.components.cloud", cloud, raising=False)
+    monkeypatch.setattr(fl, "_save", fail_after_preflight)
+    refresh = await hass.auth.async_create_refresh_token(hass_admin_user, "https://example.com/app")
+    ws = await hass_ws_client(hass, hass.auth.async_create_access_token(refresh))
+    await ws.send_json_auto_id({"type": "family_locator/add", "name": "New"})
+    assert not (await ws.receive_json())["success"]
+    assert "new" not in fl.members and not fl.data["invites"] and len(hooks) == 1
+    assert set(fl.data["pending_cloudhook_deletions"]) == hooks
+    assert set((await fl._store.async_load())["pending_cloudhook_deletions"]) == hooks
+
+    await hass.config_entries.async_unload(fl.entry.entry_id)
+    assert await hass.config_entries.async_setup(fl.entry.entry_id)
+    restored = hass.data[DOMAIN]
+    await restored.async_housekeeping()
+    assert set(restored.data["pending_cloudhook_deletions"]) == hooks
+    state["logged_in"] = True
+    hass.config.components.add("cloud")
+    await restored.async_housekeeping()
+    assert not hooks and not restored.data.get("pending_cloudhook_deletions")
+    assert not restored.data.get("known_cloudhooks")
+
+
+@pytest.mark.parametrize("cloud_configured", [False, True])
+async def test_external_only_url_does_not_queue_cloudhook_cleanup(
+    hass, hass_ws_client, hass_admin_user, monkeypatch, cloud_configured,
+):
+    import sys
+    from types import SimpleNamespace
+
+    fl = await _setup(hass)
+    original_save = fl._save
+    failed = False
+
+    async def fail_after_preflight():
+        nonlocal failed
+        if fl.data["invites"] and not failed:
+            failed = True
+            raise OSError("invitation save failed")
+        await original_save()
+
+    if cloud_configured:
+        cloud = SimpleNamespace(async_is_logged_in=lambda _hass: False,
+                                async_active_subscription=lambda _hass: False)
+        hass.config.components.add("cloud")
+        monkeypatch.setitem(sys.modules, "homeassistant.components.cloud", cloud)
+        monkeypatch.setattr("homeassistant.components.cloud", cloud, raising=False)
+    monkeypatch.setattr(fl, "_save", fail_after_preflight)
+    refresh = await hass.auth.async_create_refresh_token(hass_admin_user, "https://example.com/app")
+    ws = await hass_ws_client(hass, hass.auth.async_create_access_token(refresh))
+    await ws.send_json_auto_id({"type": "family_locator/add", "name": "New"})
+    assert not (await ws.receive_json())["success"]
+    assert "new" not in fl.members and not fl.data["invites"]
+    assert not fl.data.get("known_cloudhooks") and not fl.data.get("pending_cloudhook_deletions")
+
+
+@pytest.mark.parametrize("source", ["owntracks", "findmy"])
+async def test_failed_cloudhook_tracking_save_cleans_preflight(
+    hass, hass_ws_client, hass_admin_user, monkeypatch, source,
+):
+    import sys
+    from types import SimpleNamespace
+
+    fl = await _setup(hass)
+    hooks = set()
+    failed = False
+    original_save = fl._save
+
+    async def create(_hass, hook):
+        hooks.add(hook)
+        return "https://example.com/" + hook
+
+    async def delete(_hass, hook):
+        hooks.discard(hook)
+
+    async def fail_once():
+        nonlocal failed
+        if fl.data.get("known_cloudhooks") and not failed:
+            failed = True
+            raise OSError("cloudhook tracking save failed")
+        await original_save()
+
+    cloud = SimpleNamespace(async_is_logged_in=lambda _hass: True, async_active_subscription=lambda _hass: True,
+                            async_get_or_create_cloudhook=create, async_delete_cloudhook=delete)
+    hass.config.components.add("cloud")
+    monkeypatch.setitem(sys.modules, "homeassistant.components.cloud", cloud)
+    monkeypatch.setattr("homeassistant.components.cloud", cloud, raising=False)
+    monkeypatch.setattr(fl, "_save", fail_once)
+    refresh = await hass.auth.async_create_refresh_token(hass_admin_user, "https://example.com/app")
+    ws = await hass_ws_client(hass, hass.auth.async_create_access_token(refresh))
+    await ws.send_json_auto_id({"type": "family_locator/add", "name": "New", "source": source})
+    assert not (await ws.receive_json())["success"]
+    assert failed and "new" not in fl.members and not hooks
+    assert not fl.data.get("known_cloudhooks") and not fl.data.get("pending_cloudhook_deletions")
 
 
 @pytest.mark.parametrize("operation", ["invite", "invite_backup", "findmy"])

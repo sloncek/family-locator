@@ -101,7 +101,14 @@ class FindMyService:
     # ---------- links ----------
     async def async_prepare_link(self) -> tuple[str, str]:
         token = secrets.token_urlsafe(18)
-        return token, await self.fl.async_public_url(_hook(token))
+        try:
+            return token, await self.fl.async_public_url(_hook(token))
+        except Exception as err:
+            try:
+                await self.fl.async_cleanup_prepared(None, token)
+            except Exception as cleanup_err:
+                raise ExceptionGroup("Find My preparation and cleanup failed", [err, cleanup_err]) from err
+            raise
 
     async def async_create_link(self, mid: str, mode: str, hours: int = LINK_HOURS,
                                 prepared: tuple[str, str] | None = None) -> dict[str, Any]:
