@@ -82,6 +82,7 @@ from .i18n import from_accept_language
 from .page import render_page
 from .validation import valid_point
 from .http_security import SETUP_HEADERS, read_json_limited
+from . import lifecycle
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -227,8 +228,12 @@ class FamilyLocator:
         changed = False
         for token, inv in list(self.data["invites"].items()):
             if inv["expires"] <= now or inv.get("used"):
-                await self._drop_invite(token)
-                changed = True
+                mid = inv["member"]
+                async with lifecycle.member_lock(self, mid):
+                    if (self.data["invites"].get(token) is inv
+                            and (inv["expires"] <= now or inv.get("used"))):
+                        await lifecycle.async_finish(self._drop_invite(token))
+                        changed = True
         if changed:
             await self._save()
         for mid, until in list(self.watch_until.items()):
@@ -410,13 +415,12 @@ class FamilyLocator:
         return f"{base}{webhook.async_generate_path(webhook_id)}"
 
     async def _delete_cloudhook(self, webhook_id: str) -> None:
-        try:
-            from homeassistant.components import cloud  # noqa: PLC0415
+        if "cloud" not in self.hass.config.components:
+            return
+        from homeassistant.components import cloud  # noqa: PLC0415
 
-            if "cloud" in self.hass.config.components and cloud.async_is_logged_in(self.hass):
-                await cloud.async_delete_cloudhook(self.hass, webhook_id)
-        except Exception:  # noqa: BLE001
-            pass
+        if cloud.async_is_logged_in(self.hass):
+            await cloud.async_delete_cloudhook(self.hass, webhook_id)
 
     # ---------- where each person's location comes from ----------
     # Idea and approach from Family Map by woody4165 (github.com/VicB3C/family-map), a project derived
@@ -472,6 +476,10 @@ class FamilyLocator:
         return out
 
     async def async_set_source(self, mid: str, source: str) -> None:
+        async with lifecycle.member_lock(self, mid):
+            await lifecycle.async_finish(self._async_set_source_locked(mid, source))
+
+    async def _async_set_source_locked(self, mid: str, source: str) -> None:
         """Locate this person from now on with OwnTracks or one of their Home Assistant trackers.
 
         Their trips so far stay where they are, whichever source recorded them.
@@ -487,7 +495,7 @@ class FamilyLocator:
         await self._save()
         self._listen_sources()
         if source.startswith("device_tracker.") and (st := self.hass.states.get(source)):
-            await self._tracker_point(mid, st)  # show where it last saw them right away
+            await self._tracker_point_locked(mid, st)  # show where it last saw them right away
         async_dispatcher_send(self.hass, SIGNAL_MEMBER_UPDATED.format(mid))
 
     @callback
@@ -508,6 +516,12 @@ class FamilyLocator:
             self.hass.async_create_task(self._tracker_point(mid, new))
 
     async def _tracker_point(self, mid: str, st: State) -> None:
+        async with lifecycle.member_lock(self, mid):
+            await lifecycle.async_finish(self._tracker_point_locked(mid, st))
+
+    async def _tracker_point_locked(self, mid: str, st: State) -> None:
+        if mid not in self.members or st.state in ("unknown", "unavailable"):
+            return
         a = st.attributes
         if a.get("latitude") is None or a.get("longitude") is None:
             return
@@ -562,6 +576,10 @@ class FamilyLocator:
         return m
 
     async def async_update_member(self, mid: str, **changes: Any) -> dict[str, Any]:
+        async with lifecycle.member_lock(self, mid):
+            return await lifecycle.async_finish(self._async_update_member_locked(mid, **changes))
+
+    async def _async_update_member_locked(self, mid: str, **changes: Any) -> dict[str, Any]:
         m = self.members[mid]
         for key in ("name", "kid", "person"):
             if key in changes and changes[key] is not None:
@@ -573,39 +591,48 @@ class FamilyLocator:
         return m
 
     async def async_remove_member(self, mid: str, delete_history: bool = True) -> None:
+        async with lifecycle.member_lock(self, mid):
+            await lifecycle.async_finish(self._async_remove_member_locked(mid, delete_history))
+
+    async def _async_remove_member_locked(self, mid: str, delete_history: bool) -> None:
         if self.findmy:
-            await self.findmy.async_stop(mid)
+            await self.findmy._async_stop_locked(mid)
+        if delete_history:
+            await self.hass.async_add_executor_job(self.db.delete_member, mid)
         m = self.members.pop(mid)
         webhook.async_unregister(self.hass, m["webhook_id"])
-        await self._delete_cloudhook(m["webhook_id"])
         for token, inv in list(self.data["invites"].items()):
             if inv["member"] == mid:
                 await self._drop_invite(token)
-        if delete_history:
-            await self.hass.async_add_executor_job(self.db.delete_member, mid)
         self.last.pop(mid, None)
         await self._save()
         self._listen_sources()
+        await self._delete_cloudhook(m["webhook_id"])
         async_dispatcher_send(self.hass, SIGNAL_MEMBER_UPDATED.format(mid))
         reg = dr.async_get(self.hass)
         if dev := reg.async_get_device(identifiers={(DOMAIN, mid)}):
             reg.async_remove_device(dev.id)
 
     async def async_create_invite(self, mid: str, hours: int = INVITE_HOURS, findmy_backup: bool = False) -> dict[str, Any]:
+        async with lifecycle.member_lock(self, mid):
+            return await lifecycle.async_finish(
+                self._async_create_invite_locked(mid, hours, findmy_backup)
+            )
+
+    async def _async_create_invite_locked(self, mid: str, hours: int, findmy_backup: bool) -> dict[str, Any]:
         """New one-time setup link. Re-inviting also rotates the phone's secret."""
         m = self.members[mid]
         for token, inv in list(self.data["invites"].items()):
             if inv["member"] == mid:
                 await self._drop_invite(token)
         # Rotate even if a setup link was opened but the phone never connected.
-        await self._rotate_phone(mid)
+        await self._rotate_phone_locked(mid)
         # The setup-page request omits the key fragment; the administrator API response
         # still contains it and must travel over a trusted connection (see SECURITY.md).
         token = secrets.token_urlsafe(18)
         inv = {"member": mid, "created": int(time.time()), "expires": int(time.time() + hours * 3600), "used": False}
         if findmy_backup and self.findmy:
-            # Step 4 of their page: sign in to Find My themselves, as a backup for OwnTracks.
-            inv["fm"] = (await self.findmy.async_create_link(mid, "backup", hours))["token"]
+            inv["fm"] = (await self.findmy._async_create_link_locked(mid, "backup", hours))["token"]
         self.data["invites"][token] = inv
         self._register_invite_hook(token)
         await self._save()
@@ -613,29 +640,53 @@ class FamilyLocator:
         return {"token": token, "url": f"{url}#k={m['enc_key']}", "expires": inv["expires"], "member": mid}
 
     async def _rotate_phone(self, mid: str) -> None:
+        async with lifecycle.member_lock(self, mid):
+            await lifecycle.async_finish(self._rotate_phone_locked(mid))
+
+    async def _rotate_phone_locked(self, mid: str) -> None:
         m = self.members[mid]
-        webhook.async_unregister(self.hass, m["webhook_id"])
-        await self._delete_cloudhook(m["webhook_id"])
+        old_webhook_id = m["webhook_id"]
+        webhook.async_unregister(self.hass, old_webhook_id)
         m.update(webhook_id=secrets.token_hex(24), enc_key=new_key(), enc_on=False, connected=False)
         self._pending.pop(mid, None)
         self._hook_requests.pop(mid, None)
         self._seen_payloads.pop(mid, None)
         self._register_member_hook(mid, m)
+        await self._save()
+        await self._delete_cloudhook(old_webhook_id)
 
     async def async_revoke_invites(self, mid: str) -> None:
-        if any(inv["member"] == mid for inv in self.data["invites"].values()):
-            await self._rotate_phone(mid)
-        for token, inv in list(self.data["invites"].items()):
-            if inv["member"] == mid:
-                await self._drop_invite(token)
+        async with lifecycle.member_lock(self, mid):
+            await lifecycle.async_finish(self._async_revoke_invites_locked(mid))
+
+    async def _async_revoke_invites_locked(self, mid: str) -> None:
+        invites = [
+            (token, inv) for token, inv in self.data["invites"].items()
+            if inv["member"] == mid
+        ]
+        findmy_tokens = []
+        for token, inv in invites:
+            self.data["invites"].pop(token, None)
+            webhook.async_unregister(self.hass, _invite_hook_id(token))
+            if inv.get("fm") and self.findmy:
+                self.findmy._unlink(inv["fm"])
+                findmy_tokens.append(inv["fm"])
         await self._save()
+        if invites:
+            await self._rotate_phone_locked(mid)
+        for token in findmy_tokens:
+            await self.findmy._discard_pending(token)
+            await self._delete_cloudhook(f"flfm_{token}")
+        for token, _inv in invites:
+            await self._delete_cloudhook(_invite_hook_id(token))
 
     async def _drop_invite(self, token: str) -> None:
         inv = self.data["invites"].pop(token, None)
-        if inv and inv.get("fm") and self.findmy:
-            await self.findmy._drop(inv["fm"])
         hook = _invite_hook_id(token)
         webhook.async_unregister(self.hass, hook)
+        await self._save()
+        if inv and inv.get("fm") and self.findmy:
+            await self.findmy._drop(inv["fm"])
         await self._delete_cloudhook(hook)
 
     @callback
@@ -660,16 +711,27 @@ class FamilyLocator:
         lang = from_accept_language(request.headers.get("Accept-Language"))
         if not inv or inv["expires"] <= time.time() or inv.get("used") or inv["member"] not in self.members:
             return web.Response(text=render_page(None, None, ua, lang=lang), content_type="text/html", headers=SETUP_HEADERS)
-        m = self.members[inv["member"]]
-        url = await self.async_public_url(m["webhook_id"])
+        mid = inv["member"]
+        m = self.members[mid]
+        webhook_id = m["webhook_id"]
+        url = await self.async_public_url(webhook_id)
+        fm_url = None
+        fm_token = inv.get("fm")
+        fm_link = self.findmy.links.get(fm_token) if fm_token and self.findmy else None
+        if fm_link:
+            fm_url = await self.findmy.async_link_url(fm_token)
+        if (self.data["invites"].get(token) is not inv or inv.get("used")
+                or inv["expires"] <= time.time() or self.members.get(mid) is not m
+                or m.get("webhook_id") != webhook_id
+                or (fm_link and (self.findmy.links.get(fm_token) is not fm_link
+                                 or fm_link.get("used") or fm_link["expires"] <= time.time()
+                                 or fm_link.get("member") != mid))):
+            return web.Response(text=render_page(None, None, ua, lang=lang), content_type="text/html", headers=SETUP_HEADERS)
         cfg = self.owntracks_config(m, url)
         raw = json.dumps(cfg, separators=(",", ":")).encode()
         # OwnTracks wants standard, padded Base64, URL-encoded (+ / = must survive the query string).
         # The page adds the encryption key from the link's #fragment before building its own link.
         link = "owntracks:///config?inline=" + quote(base64.b64encode(raw).decode(), safe="")
-        fm_url = None
-        if inv.get("fm") and self.findmy and inv["fm"] in self.findmy.links:
-            fm_url = await self.findmy.async_link_url(inv["fm"])
         return web.Response(text=render_page(m, link, ua, cfg, lang, fm_url), content_type="text/html", headers=SETUP_HEADERS)
 
     def _waypoints(self) -> list[dict[str, Any]]:
@@ -706,13 +768,20 @@ class FamilyLocator:
             "ignoreStaleLocations": 0,
             "ignoreInaccurateLocations": 0,
             "downgrade": 0,
-            "waypoints": self._waypoints(),
+            "waypoints": [],
             **SIGNIFICANT_CFG,
         }
         return cfg
 
     # ---------- incoming locations ----------
     async def _handle_location_hook(self, hass: HomeAssistant, webhook_id: str, request: web.Request) -> web.Response:
+        mid = next((k for k, m in self.members.items() if m["webhook_id"] == webhook_id), None)
+        if mid is None:
+            return web.json_response([])
+        async with lifecycle.member_lock(self, mid):
+            return await lifecycle.async_finish(self._handle_location_locked(hass, webhook_id, request))
+
+    async def _handle_location_locked(self, hass: HomeAssistant, webhook_id: str, request: web.Request) -> web.Response:
         mid = next((k for k, m in self.members.items() if m["webhook_id"] == webhook_id), None)
         if mid is None:
             return web.json_response([])
@@ -755,7 +824,8 @@ class FamilyLocator:
                 data = msg.get("data")
                 if not isinstance(data, str) or len(data) > 350_000:
                     raise ValueError("Invalid envelope")
-                fingerprint = hashlib.sha256(data.encode()).digest()
+                ciphertext = base64.b64decode(data, validate=True)
+                fingerprint = hashlib.sha256(ciphertext).digest()
                 if fingerprint in seen or fingerprint in fingerprints:
                     return web.json_response([], status=409)
                 inner = json.loads(decrypt_payload(key, data))
@@ -807,15 +877,13 @@ class FamilyLocator:
             await self._save()
             async_dispatcher_send(self.hass, SIGNAL_MEMBER_UPDATED.format(mid))
         visible: set[str] = set()
-        user_ids = {st.attributes.get("user_id") for entity in access.member_keys(self, mid)
-                    if entity.startswith("person.") and (st := self.hass.states.get(entity))}
-        user_ids.discard(None)
+        user = await access.async_phone_user(self, m)
         # An unlinked or ambiguously linked phone receives no other people's positions.
-        if len(user_ids) == 1:
-            user = await self.hass.auth.async_get_user(next(iter(user_ids)))
-            if user and user.is_active:
-                visible = {other for other in self.members if access.can_see(self, user, other)}
+        if user:
+            visible = {other for other in self.members if access.can_see(self, user, other)}
         out = self._reply(mid, visible)
+        # Zones are sent only in the authenticated, encrypted reply, never in the public setup page.
+        out.extend(self._waypoints())
         if out and key and m.get("enc_on"):
             # OwnTracks (iOS and the Recorder) expect ONE {"_type":"encrypted"} object here, not a list holding it.
             return web.json_response({"_type": "encrypted", "data": encrypt_payload(key, json.dumps(out, separators=(",", ":")))})

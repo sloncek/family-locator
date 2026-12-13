@@ -114,7 +114,8 @@ async def test_person_signs_in_themselves(hass, apple):
     await fl.async_add_member("Alexa")
     link, post, page = await _sign_up(fl, "alexa")
     assert "Hi Alexa! Connect Find My" in page.text
-    assert "never saved" in page.text
+    assert "does not intentionally store it as member data" in page.text
+    assert "administrator and any HTTPS-terminating proxy must be trusted" in page.text
 
     r = await post(step="signin", apple_id="alexa@icloud.com", password="wrong")
     assert r["state"] == "error" and "didn't work" in r["msg"]
@@ -229,6 +230,17 @@ async def test_reminder_goes_to_a_parent_without_her_app(hass, apple):
     fl = await _setup(hass)
     await fl.async_add_member("Alexa", kid=True)
     await fl.async_add_member("Dad")
+    dad = await hass.auth.async_create_user("Dad")
+    fl.members["dad"]["person"] = "person.dad"
+    hass.states.async_set("person.dad", "home", {
+        "user_id": dad.id,
+        "device_trackers": ["device_tracker.family_locator_dad"],
+    })
+    fl.data["access"][dad.id] = {
+        "see": ["device_tracker.family_locator_alexa"],
+        "history": "none",
+        "live": False,
+    }
     fl.members["alexa"]["connected"] = True
     _, post, _ = await _sign_up(fl, "alexa")
     await post(step="signin", apple_id="alexa@icloud.com", password=APPLE_PW)

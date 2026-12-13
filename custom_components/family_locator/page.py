@@ -123,7 +123,7 @@ def _findmy_step(url: str | None, ios: bool, T) -> str:
         return ""
     return f"""
 <div class="step"><h2><span class="num">4</span>{T("Backup for iPhone: Find My (optional)")}</h2>
-<div>{T("If OwnTracks ever gets closed, your family can still see roughly where you are through Apple's Find My. You sign in to your own Apple Account; your password is never saved or shown to anyone.")}</div>
+<div>{T("If OwnTracks ever gets closed, your family can still see roughly where you are through Apple's Find My. You sign in to your own Apple Account. The password passes through Home Assistant for sign-in; the administrator and any HTTPS-terminating proxy must be trusted with it.")}</div>
 <a class="btn {'' if ios else 'alt'}" href="{html.escape(url, quote=True)}">{T("Set up Find My backup")}</a>
 <div class="note">{T("No iPhone, or rather not? Just skip this step.")}</div>
 </div>"""
@@ -158,7 +158,7 @@ def render_findmy_page(member: dict[str, Any] | None, mode: str | None, lang: st
 <p class="sub">{what}</p>
 
 <div class="step" id="s-signin"><h2><span class="num">1</span>{T("Sign in to your Apple Account")}</h2>
-<div>{T("Use the Apple Account on your iPhone. Your password goes straight to your family's Home Assistant to sign in once. It's never saved, and nobody else sees it.")}</div>
+<div>{T("Use the Apple Account on your iPhone. Your password passes through your family's Home Assistant for sign-in. The integration does not intentionally store it as member data, but the administrator and any HTTPS-terminating proxy must be trusted with it; secure erasure from memory cannot be guaranteed.")}</div>
 <label for="aid">{T("Apple Account email")}</label><input id="aid" type="email" autocomplete="username" autocapitalize="off" spellcheck="false">
 <label for="pw">{T("Password")}</label><input id="pw" type="password" autocomplete="current-password">
 <button class="btn go" id="b-signin">{T("Sign in")}</button>
@@ -174,16 +174,16 @@ def render_findmy_page(member: dict[str, Any] | None, mode: str | None, lang: st
 </div>
 
 <div class="step hide" id="s-pick"><h2><span class="num">3</span>{T("Pick your iPhone")}</h2>
-<div>{T("Only the device you pick is located. Nothing else on your Apple Account is read.")}</div>
+<div>{T("Family Locator requests locations only for the device you pick. Apple's session remains account-scoped, so someone with access to Home Assistant's stored session may have broader access.")}</div>
 <div id="devs"></div>
 <button class="btn go" id="b-pick">{T("Use this device")}</button>
 <div class="err" id="e-pick"></div>
 </div>
 
 <div class="step hide" id="s-done"><h2>✅ {T("Done")}</h2><div class="ok" id="m-done"></div>
-<div class="note">{T("To stop it at any time, ask whoever runs your family's Home Assistant, or change your Apple Account password.")}</div></div>
+<div class="note">{T("To stop it locally, ask whoever runs your family's Home Assistant. Changing your Apple Account password may revoke Apple's session; verify this in Apple's account controls.")}</div></div>
 
-<div class="note">&#128274; {T("Find My locations are less exact than OwnTracks and have no crash check. Your family's Home Assistant keeps Apple's sign-in session (never your password) so it can ask Find My where your iPhone is.")}</div>
+<div class="note">&#128274; {T("Find My locations are less exact than OwnTracks and have no crash check. Home Assistant keeps Apple's account-scoped sign-in session so it can request the selected device's location.")}</div>
 <script>
 (function(){{
 const $=id=>document.getElementById(id);

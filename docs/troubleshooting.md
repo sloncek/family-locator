@@ -40,4 +40,4 @@ Trip lines follow roads using the free OSRM service. If it's busy, lines are dra
 The phone that should be notified needs the **Home Assistant app** signed in, and the alert must have that phone ticked under **Send to**. iPhone also needs **Critical Alerts** allowed for the crash check.
 
 ### Still stuck?
-Open an [issue](https://github.com/hurrell87/family-locator/issues) and include your Home Assistant version, the phone type, and any lines from **Settings → System → Logs** that mention `family_locator`. Please remove locations and links before posting.
+Open an [issue](https://github.com/sloncek/family-locator/issues) and include your Home Assistant version, the phone type, and any lines from **Settings → System → Logs** that mention `family_locator`. Please remove locations and links before posting.

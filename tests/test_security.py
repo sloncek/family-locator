@@ -1,8 +1,10 @@
 """Security regression tests against real Home Assistant integration objects."""
 from __future__ import annotations
 
+import asyncio
 import json
 import time
+import base64
 from pathlib import Path
 
 import pytest
@@ -12,6 +14,7 @@ from homeassistant.helpers.network import NoURLAvailableError
 from custom_components.family_locator import access
 from custom_components.family_locator.crypto import decrypt_payload, encrypt_payload, new_key
 from custom_components.family_locator.const import DOMAIN, STORAGE_KEY, CONF_EXTERNAL_SERVICES
+from custom_components.family_locator import hub as hub_module
 from custom_components.family_locator.safety import ACTION_OK, ACTION_ACK
 from custom_components.family_locator.validation import valid_point
 from tests.test_encrypted_reply import _setup, _Req
@@ -79,6 +82,22 @@ async def test_replay_does_not_consume_new_commands(hass):
     assert r.status == 409 and fl._pending[m['id']]
 
 
+async def test_replay_fingerprint_uses_ciphertext_bytes(hass):
+    fl, m, _ = await phone(hass)
+    body = envelope(m['enc_key'], {'_type': 'status'})
+    encoded = body['data']
+    alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+    padding = len(encoded) - len(encoded.rstrip('='))
+    assert padding in (1, 2)
+    last = alphabet.index(encoded[-padding - 1])
+    altered = encoded[:-padding - 1] + alphabet[last | 1] + ('=' * padding)
+    assert base64.b64decode(altered, validate=True) == base64.b64decode(encoded, validate=True)
+
+    assert (await fl._handle_location_hook(hass, m['webhook_id'], _Req(body))).status == 200
+    replay = {'_type': 'encrypted', 'data': altered}
+    assert (await fl._handle_location_hook(hass, m['webhook_id'], _Req(replay))).status == 409
+
+
 async def test_plaintext_is_rejected_after_connecting(hass):
     fl, m, _ = await phone(hass)
     await fl._handle_location_hook(hass, m['webhook_id'], _Req(envelope(m['enc_key'], location())))
@@ -105,6 +124,56 @@ async def test_reinvite_and_revoke_rotate_even_unconnected_phones(hass):
     assert inv['token'] not in fl.data['invites']
 
 
+async def test_failed_cloudhook_deletion_is_reported_after_revocation_is_persisted(hass, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    fl, member, invite = await phone(hass)
+    old_webhook = member['webhook_id']
+    old_key = member['enc_key']
+    hass.config.components.add('cloud')
+
+    async def fail_delete(*_args):
+        raise OSError('cloudhook deletion failed')
+
+    cloud = SimpleNamespace(async_is_logged_in=lambda _hass: True, async_delete_cloudhook=fail_delete)
+    monkeypatch.setitem(sys.modules, 'homeassistant.components.cloud', cloud)
+    monkeypatch.setattr('homeassistant.components.cloud', cloud, raising=False)
+    with pytest.raises(OSError, match='cloudhook deletion failed'):
+        await fl.async_revoke_invites(member['id'])
+
+    assert member['webhook_id'] != old_webhook and member['enc_key'] != old_key
+    assert invite['token'] not in fl.data['invites']
+    stored = await fl._store.async_load()
+    assert invite['token'] not in stored['invites']
+    assert stored['members'][member['id']]['webhook_id'] == member['webhook_id']
+
+
+async def test_housekeeping_serializes_expired_invite_cleanup_with_reissue(hass, monkeypatch):
+    fl, member, invite = await phone(hass)
+    fl.data["invites"][invite["token"]]["expires"] = time.time() - 1
+    started, release = asyncio.Event(), asyncio.Event()
+    original_drop = fl._drop_invite
+
+    async def slow_drop(token):
+        if token == invite["token"] and not started.is_set():
+            started.set()
+            await release.wait()
+        await original_drop(token)
+
+    monkeypatch.setattr(fl, "_drop_invite", slow_drop)
+    cleanup = asyncio.create_task(fl.async_housekeeping())
+    await started.wait()
+    reissue = asyncio.create_task(fl.async_create_invite(member["id"]))
+    await asyncio.sleep(0)
+    assert not reissue.done()
+
+    release.set()
+    await cleanup
+    new_invite = await reissue
+    assert new_invite["token"] in fl.data["invites"]
+
+
 async def test_phone_reply_uses_current_login_permissions(hass, hass_admin_user):
     fl, m, _ = await phone(hass)
     await fl.async_add_member('Other')
@@ -128,7 +197,7 @@ async def test_phone_reply_uses_current_login_permissions(hass, hass_admin_user)
 
 @pytest.mark.parametrize('changes', [
     {'lat': 91}, {'lon': -181}, {'lat': float('nan')}, {'lon': float('inf')},
-    {'tst': int(time.time()) + 3600}, {'tst': 0}, {'lat': True}, {'vel': -1},
+    {'tst': int(time.time()) + 3600}, {'tst': 0}, {'tst': time.time()}, {'lat': True}, {'vel': -1},
     {'acc': float('inf')}, {'batt': 101}, {'conn': {}}, {'tst': 'bad'},
 ])
 async def test_invalid_points_never_reach_storage(hass, changes):
@@ -152,6 +221,34 @@ async def test_setup_headers_and_key_not_embedded_in_html(hass):
     assert r.headers['X-Frame-Options'] == 'DENY'
     assert m['enc_key'] not in r.text
     assert 'id="go" href=' not in r.text
+
+
+async def test_setup_page_rechecks_invite_after_public_url_lookup(hass, monkeypatch):
+    fl, member, invite = await phone(hass)
+    entered, release = asyncio.Event(), asyncio.Event()
+    rendered_members = []
+    original_render = hub_module.render_page
+
+    async def slow_public_url(webhook_id):
+        entered.set()
+        await release.wait()
+        return "https://example.test/webhook"
+
+    def record_render(rendered_member, *args, **kwargs):
+        rendered_members.append(rendered_member)
+        return original_render(rendered_member, *args, **kwargs)
+
+    monkeypatch.setattr(fl, "async_public_url", slow_public_url)
+    monkeypatch.setattr(hub_module, "render_page", record_render)
+    page = asyncio.create_task(fl._handle_invite_hook(hass, "fljoin_" + invite["token"], Req("GET")))
+    await entered.wait()
+    old_webhook = member["webhook_id"]
+    await fl.async_revoke_invites(member["id"])
+    assert member["webhook_id"] != old_webhook
+
+    release.set()
+    await page
+    assert rendered_members[-1] is None
 
 
 async def test_https_is_required_when_generating_urls(hass):
@@ -208,6 +305,7 @@ async def test_apple_pending_files_deleted_on_expiry_and_stop(hass, apple):
     link, post, _ = await _sign_up(fl, 'secure')
     await post(step='signin', apple_id='a@icloud.com', password=APPLE_PW)
     pend = fl.findmy._pending[link['token']]
+    assert pend['member'] == 'secure'
     folder = Path(pend['folder'])
     (folder / 'session').write_text('sensitive session')
     pend['t'] = time.time() - PENDING_SECONDS - 1
@@ -303,8 +401,33 @@ async def test_stop_during_apple_signin_does_not_restore_pending_session(hass, a
     monkeypatch.setattr(fm, 'sign_in', slow)
     task = asyncio.create_task(post(step='signin', apple_id='a@icloud.com', password=APPLE_PW))
     assert await hass.async_add_executor_job(entered.wait, 5)
-    await fl.findmy.async_stop('secure')
+    stop_task = asyncio.create_task(fl.findmy.async_stop('secure'))
+    await asyncio.sleep(0)
     finish.set()
     result = await task
-    assert result['state'] == 'error' and not fl.findmy._pending
+    await stop_task
+    assert result['state'] in ('code', 'pick') and not fl.findmy._pending
     assert not (Path(fl.findmy.base) / ('pending_' + link['token'])).exists()
+
+
+async def test_failed_findmy_cleanup_stops_polling_and_preserves_owner(hass, apple, monkeypatch):
+    fl = await _setup(hass)
+    await fl.async_add_member('Secure')
+    link, post, _ = await _sign_up(fl, 'secure')
+    await post(step='signin', apple_id='a@icloud.com', password=APPLE_PW)
+    pending = fl.findmy._pending[link['token']]
+    assert pending['member'] == 'secure'
+    fl.members['secure']['findmy'] = {'state': 'ok', 'apple_id': 'a@icloud.com', 'device': 'dev-iphone'}
+
+    def fail_delete(*_args):
+        raise OSError("session cleanup failed")
+
+    monkeypatch.setattr(fm, 'forget', fail_delete)
+    with pytest.raises(OSError, match="session cleanup failed"):
+        await fl.findmy.async_stop('secure')
+
+    assert fl.members['secure']['findmy']['state'] == 'stopping'
+    assert fl.findmy._pending[link['token']]['member'] == 'secure'
+    assert link['token'] not in fl.findmy.links
+    fl.findmy.tick(time.time() + 3600)
+    assert 'secure' not in fl.findmy._busy

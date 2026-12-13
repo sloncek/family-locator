@@ -158,7 +158,12 @@ async def test_upgrade_requires_explicit_grants_for_existing_logins(hass, hass_w
 
 async def test_map_library_is_served_locally(hass, hass_client, family):
     client = await hass_client()
-    for path in ("/family_locator_static/maplibre-gl.js?v=4.7.1", "/family_locator_static/maplibre-gl.css?v=4.7.1"):
+    for path in (
+        "/family_locator_static/maplibre-gl.mjs?v=6.4.1",
+        "/family_locator_static/maplibre-gl-shared.mjs?v=6.4.1",
+        "/family_locator_static/maplibre-gl-worker.mjs?v=6.4.1",
+        "/family_locator_static/maplibre-gl.css?v=6.4.1",
+    ):
         resp = await client.get(path)
         assert resp.status == 200, path
         assert len(await resp.read()) > 10_000

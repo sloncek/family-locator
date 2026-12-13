@@ -4,8 +4,10 @@ Family Locator can locate an iPhone through Apple's **Find My**, either as a **b
 person's **only** source. Find My is built into every iPhone, so it keeps working even if someone closes all their
 apps.
 
-**Each person signs in to their own Apple Account, on their own setup link.** Whoever runs Home Assistant never sees
-or types their Apple password. Only the person being located needs an iPhone; the people watching can use any phone.
+**Each person signs in to their own Apple Account, on their own setup link.** The password is submitted over HTTPS to
+Home Assistant for sign-in, so the Home Assistant administrator and any TLS-terminating proxy are trusted with it.
+Family Locator does not store it in its persistent member data; the password cannot be guaranteed erased from process
+memory. Only the person being located needs an iPhone; the people watching can use any phone.
 
 ## Backup or only?
 
@@ -31,7 +33,8 @@ Find My**. Send them the link it shows.
 **What they do on their link:**
 1. Sign in with their Apple Account email and password.
 2. Type the 6-digit code Apple sends to their iPhone.
-3. Pick their iPhone from the list. Only that device is located.
+3. Pick their iPhone from the list. Family Locator polls that selected device; the saved Apple session is account
+scoped, not a device-scoped credential.
 
 ## When OwnTracks gets closed
 
@@ -42,19 +45,20 @@ minute while they move, every 5 minutes when they're out, and every 15 at home. 
 If Find My shows they've gone somewhere (more than 300 m from where OwnTracks last saw them), OwnTracks was closed,
 not just sitting still. Family Locator then sends a reminder:
 - to **them**, if they have the Home Assistant app: "Family Locator isn't running. Tap to open OwnTracks."
-- otherwise to the **parents** (everyone on the map who isn't a kid and has the Home Assistant app): "Alexa's
+- otherwise to **adult members whose active, uniquely linked HA login may see them and who have the Home Assistant app**: "Alexa's
   OwnTracks stopped at 2:15 PM. Ask them to open OwnTracks."
 
 At most one reminder every 3 hours, none between 10 PM and 7 AM. As soon as OwnTracks reports again, it takes over.
 
 ## Privacy and security
 
-- Their Apple password is used once, to sign in, then thrown away. It's never saved, logged or shown to anyone.
+- Their Apple password is used for sign-in and is not included in persistent member data or intentionally logged.
+  The value passes through the HA process and Python cannot guarantee secure memory erasure.
 - Home Assistant keeps Apple's sign-in session (in `.storage/family_locator_findmy/`), which lets it ask Find My
   where the chosen iPhone is. Anyone with full access to your Home Assistant's files could misuse that session while
   it's valid, so only use this if the person trusts whoever runs your Home Assistant.
-- To stop it: an admin taps **Stop Find My** (this deletes the session), or the person changes their Apple Account
-  password.
+- To stop it: an admin taps **Stop Find My**, which deletes the locally saved session. A password change may revoke
+  Apple's session, but use Apple's account controls to verify.
 - Find My locations aren't end-to-end encrypted by Family Locator the way OwnTracks locations are.
 
 ## When Apple ends the session

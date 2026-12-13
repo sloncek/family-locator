@@ -2,8 +2,9 @@
 either as their only source or as a backup for OwnTracks.
 
 * Setup: an admin sends a link (or ticks "Also use Find My as a backup" when adding someone). The
-  person signs in to Apple on that page themselves, enters Apple's code and picks their iPhone. The
-  password is used for that one sign-in and never stored; only Apple's session is kept.
+  person signs in to Apple on that page themselves, enters Apple's code and picks their iPhone.
+  The password passes through Home Assistant and is not intentionally persisted; only Apple's
+  account-scoped session is kept.
 * Backup: while OwnTracks reports, Find My is only checked now and then to keep the session alive.
   When OwnTracks goes quiet, Find My fills in: every minute while they move, every 5 minutes when
   they're away, every 15 at home. As soon as OwnTracks reports again, it takes over.
@@ -25,11 +26,12 @@ from homeassistant.components import webhook
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 
-from . import findmy as fm
+from . import access, findmy as fm
 from .const import DOMAIN, SIGNAL_MEMBER_UPDATED, SOURCE_FINDMY, SOURCE_OWNTRACKS
 from .i18n import from_accept_language, tr
 from .page import render_findmy_page
 from .http_security import SETUP_HEADERS, read_json_limited
+from . import lifecycle
 
 if TYPE_CHECKING:
     from .hub import FamilyLocator
@@ -98,6 +100,10 @@ class FindMyService:
 
     # ---------- links ----------
     async def async_create_link(self, mid: str, mode: str, hours: int = LINK_HOURS) -> dict[str, Any]:
+        async with lifecycle.member_lock(self.fl, mid):
+            return await lifecycle.async_finish(self._async_create_link_locked(mid, mode, hours))
+
+    async def _async_create_link_locked(self, mid: str, mode: str, hours: int = LINK_HOURS) -> dict[str, Any]:
         """A setup link for just the Find My step. mode: backup (OwnTracks stays) or only."""
         for token, link in list(self.links.items()):
             if link["member"] == mid:
@@ -112,24 +118,36 @@ class FindMyService:
     async def async_link_url(self, token: str) -> str:
         return await self.fl.async_public_url(_hook(token))
 
-    async def _drop(self, token: str) -> None:
+    def _unlink(self, token: str) -> None:
         self.links.pop(token, None)
-        await self._discard_pending(token)
         webhook.async_unregister(self.hass, _hook(token))
+
+    async def _drop(self, token: str) -> None:
+        self._unlink(token)
+        await self.fl.async_save()
+        await self._discard_pending(token)
         await self.fl._delete_cloudhook(_hook(token))
 
     async def _discard_pending(self, token: str) -> None:
-        self._pending.pop(token, None)
         await self.hass.async_add_executor_job(fm.forget, self.base, f"pending_{token}")
+        self._pending.pop(token, None)
 
     async def async_cleanup(self, now: float) -> None:
+        member_ids = set(self.fl.members)
+        member_ids.update(link.get("member") for link in self.links.values() if link.get("member"))
+        member_ids.update(p.get("member") for p in self._pending.values() if p.get("member"))
+        for mid in member_ids:
+            async with lifecycle.member_lock(self.fl, mid):
+                await lifecycle.async_finish(self._async_cleanup_member_locked(mid, now))
+
+    async def _async_cleanup_member_locked(self, mid: str, now: float) -> None:
         changed = False
         for token, link in list(self.links.items()):
-            if token not in self._signing and (link["expires"] <= now or link.get("used")):
+            if link["member"] == mid and token not in self._signing and (link["expires"] <= now or link.get("used")):
                 await self._drop(token)
                 changed = True
         for token, pend in list(self._pending.items()):
-            if token not in self._signing and now - pend["t"] > PENDING_SECONDS:
+            if pend.get("member") == mid and token not in self._signing and now - pend["t"] > PENDING_SECONDS:
                 await self._discard_pending(token)
         if changed:
             await self.fl.async_save()
@@ -163,10 +181,18 @@ class FindMyService:
             return _json({"state": "error", "msg": "Bad request"}, status=400)
         if not isinstance(body, dict):
             return _json({"state": "error", "msg": "Bad request"}, status=400)
+        mid = link["member"]
+        async with lifecycle.member_lock(self.fl, mid):
+            return await lifecycle.async_finish(self._handle_step_locked(token, link, mid, body, lang))
+
+    async def _handle_step_locked(self, token: str, link: dict[str, Any], mid: str,
+                                  body: dict[str, Any], lang: str) -> web.Response:
+        if (self.links.get(token) is not link or self.fl.members.get(mid) is None
+                or link.get("used") or link["expires"] <= time.time()):
+            return _json({"state": "error", "msg": tr("This link has expired", lang)})
         if token in self._signing:
             return _json({"state": "error", "msg": "Sign-in in progress"}, status=429)
         step = body.get("step")
-        mid = link["member"]
         self._signing.add(token)
         try:
             if step in ("code", "resend", "pick"):
@@ -187,7 +213,7 @@ class FindMyService:
                 sent = bool(pend) and await self.hass.async_add_executor_job(fm.send_code, pend["api"])
                 return _json({"state": "code", "msg": tr("New code sent.", lang) if sent else tr("Couldn't send a new code. Try again in a minute.", lang)})
             if step == "pick":
-                return _json(await self._step_pick(token, link, mid, body, lang))
+                return _json(await self._step_pick_locked(token, link, mid, body, lang))
         except fm.SignInFailed as err:
             return _json({"state": "error", "msg": tr(str(err), lang)})
         except Exception:  # noqa: BLE001 - never leak details (or a password) to the page or the log
@@ -235,7 +261,10 @@ class FindMyService:
         if token not in self.links or link["expires"] <= time.time() or mid not in self.fl.members:
             await self._discard_pending(token)
             return {"state": "error", "msg": "This link has expired"}
-        self._pending[token] = {"api": api, "apple_id": apple_id, "folder": folder, "t": time.time(), "sent": time.time()}
+        self._pending[token] = {
+            "api": api, "apple_id": apple_id, "folder": folder, "member": mid,
+            "t": time.time(), "sent": time.time(),
+        }
         if needs_code:
             sent = await self.hass.async_add_executor_job(fm.send_code, api)
             return {"state": "code", "msg": "" if sent else tr("Apple didn't send a code. Tap Send a new code.", lang)}
@@ -262,7 +291,7 @@ class FindMyService:
         pend["devices"] = {d["id"]: d for d in devs}
         return {"state": "pick", "devices": [{"id": d["id"], "name": d["name"], "model": d["model"]} for d in devs]}
 
-    async def _step_pick(self, token, link, mid, body, lang) -> dict[str, Any]:
+    async def _step_pick_locked(self, token, link, mid, body, lang) -> dict[str, Any]:
         pend = self._pending.get(token)
         if not pend or "devices" not in pend:
             return {"state": "signin", "msg": tr("Sign in again.", lang)}
@@ -278,7 +307,7 @@ class FindMyService:
         self._api.pop(mid, None)  # signs in from the saved session on first use
         self._next[mid] = 0
         if link.get("mode") == "only":
-            await self.fl.async_set_source(mid, SOURCE_FINDMY)
+            await self.fl._async_set_source_locked(mid, SOURCE_FINDMY)
         link["used"] = True
         self._pending.pop(token, None)
         await self._drop(token)
@@ -290,15 +319,26 @@ class FindMyService:
 
     # ---------- admin actions ----------
     async def async_stop(self, mid: str) -> None:
+        async with lifecycle.member_lock(self.fl, mid):
+            await lifecycle.async_finish(self._async_stop_locked(mid))
+
+    async def _async_stop_locked(self, mid: str) -> None:
         m = self.fl.members[mid]
-        m.pop("findmy", None)
+        if f := m.get("findmy"):
+            f["state"] = "stopping"
+            await self.fl.async_save()
         self._api.pop(mid, None)
         for token, link in list(self.links.items()):
             if link["member"] == mid:
                 await self._drop(token)
+        for token, pending in list(self._pending.items()):
+            if pending.get("member") == mid:
+                await self._discard_pending(token)
         await self.hass.async_add_executor_job(fm.forget, self.base, mid)
+        m.pop("findmy", None)
+        self._next.pop(mid, None)
         if self.fl.source_of(m) == SOURCE_FINDMY:
-            await self.fl.async_set_source(mid, SOURCE_OWNTRACKS)
+            await self.fl._async_set_source_locked(mid, SOURCE_OWNTRACKS)
         await self.fl.async_save()
         async_dispatcher_send(self.hass, SIGNAL_MEMBER_UPDATED.format(mid))
 
@@ -364,36 +404,44 @@ class FindMyService:
 
     async def _check(self, mid: str, fresh: bool) -> None:
         try:
-            m = self.fl.members.get(mid)
-            f = m and m.get("findmy")
-            if not f:
-                return
-            try:
-                p = await self.hass.async_add_executor_job(self._locate_blocking, mid, f, fresh)
-            except fm.SignInNeeded:
-                f["state"] = "reauth"
-                self._api.pop(mid, None)
-                await self.fl.async_save()
-                self._tell_admins_reauth(mid)
-                async_dispatcher_send(self.hass, SIGNAL_MEMBER_UPDATED.format(mid))
-                return
-            except Exception:  # noqa: BLE001 - Apple hiccup: try again next time
-                _LOGGER.debug("Find My check failed for %s", mid, exc_info=True)
-                return
-            if not p or not self._in_charge(mid):
-                return
-            pts = self._fm_pts.setdefault(mid, [])
-            if not pts or p["tst"] > pts[-1]["tst"]:
-                pts.append(p)
-                del pts[:-5]
-            last = self.fl.last.get(mid)
-            if last and p["tst"] <= last["tst"] + 20:
-                return  # nothing newer than what we already have
-            if await self.fl._add_point(mid, {**p, "t": "findmy", "conn": "m"}):
-                async_dispatcher_send(self.hass, SIGNAL_MEMBER_UPDATED.format(mid))
-                self._maybe_nudge(mid, p)
+            async with lifecycle.member_lock(self.fl, mid):
+                await lifecycle.async_finish(self._check_locked(mid, fresh))
         finally:
             self._busy.discard(mid)
+
+    async def _check_locked(self, mid: str, fresh: bool) -> None:
+        m = self.fl.members.get(mid)
+        f = m and m.get("findmy")
+        if not f or f.get("state") != "ok":
+            return
+        try:
+            p = await self.hass.async_add_executor_job(self._locate_blocking, mid, f, fresh)
+        except fm.SignInNeeded:
+            if self.fl.members.get(mid) is not m or m.get("findmy") is not f:
+                return
+            f["state"] = "reauth"
+            self._api.pop(mid, None)
+            await self.fl.async_save()
+            self._tell_admins_reauth(mid)
+            async_dispatcher_send(self.hass, SIGNAL_MEMBER_UPDATED.format(mid))
+            return
+        except Exception:  # noqa: BLE001 - fail closed: do not publish a location from a failed poll
+            _LOGGER.warning("Find My check failed for %s; no location was updated", mid, exc_info=True)
+            return
+        if self.fl.members.get(mid) is not m or m.get("findmy") is not f:
+            return
+        if not p or not self._in_charge(mid):
+            return
+        pts = self._fm_pts.setdefault(mid, [])
+        if not pts or p["tst"] > pts[-1]["tst"]:
+            pts.append(p)
+            del pts[:-5]
+        last = self.fl.last.get(mid)
+        if last and p["tst"] <= last["tst"] + 20:
+            return
+        if await self.fl._add_point(mid, {**p, "t": "findmy", "conn": "m"}):
+            async_dispatcher_send(self.hass, SIGNAL_MEMBER_UPDATED.format(mid))
+            self._maybe_nudge(mid, p)
 
     def _locate_blocking(self, mid: str, f: dict[str, Any], fresh: bool) -> dict[str, Any] | None:
         api = self._api.get(mid)
@@ -425,8 +473,15 @@ class FindMyService:
                          tr("OwnTracks stopped at {time}, so your family sees a less exact location. Tap to open OwnTracks.", time=since),
                          {"url": "owntracks:///", "clickAction": "owntracks:///", "tag": f"fl_ot_{mid}"})
             return
-        for oid, o in self.fl.members.items():
+        self.hass.async_create_task(self._notify_stopped_admins(mid, first, since))
+
+    async def _notify_stopped_admins(self, mid: str, first: str, since: str) -> None:
+        for oid, o in list(self.fl.members.items()):
             if oid == mid or o.get("kid"):
+                continue
+            if not await access.async_can_receive(self.fl, o, mid):
+                continue
+            if self.fl.members.get(oid) is not o or mid not in self.fl.members:
                 continue
             svc = self.fl._companion(o)[0]
             if svc:
@@ -437,8 +492,15 @@ class FindMyService:
     def _tell_admins_reauth(self, mid: str) -> None:
         m = self.fl.members[mid]
         first = m["name"].split(" ")[0]
-        for oid, o in self.fl.members.items():
+        self.hass.async_create_task(self._notify_reauth_admins(mid, first))
+
+    async def _notify_reauth_admins(self, mid: str, first: str) -> None:
+        for oid, o in list(self.fl.members.items()):
             if o.get("kid"):
+                continue
+            if not await access.async_can_receive(self.fl, o, mid):
+                continue
+            if self.fl.members.get(oid) is not o or mid not in self.fl.members:
                 continue
             svc = self.fl._companion(o)[0]
             if svc:
@@ -465,7 +527,8 @@ def _move(src: str, base: str, mid: str) -> None:
     from pathlib import Path  # noqa: PLC0415
 
     dest = Path(base) / mid
-    shutil.rmtree(dest, ignore_errors=True)
+    if dest.exists():
+        shutil.rmtree(dest)
     shutil.move(src, dest)
     dest.chmod(0o700)
 
