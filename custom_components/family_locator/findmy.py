@@ -16,6 +16,7 @@ from __future__ import annotations
 import inspect
 import logging
 import shutil
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -152,7 +153,7 @@ def locate(api: Any, device_id: str, fresh: bool) -> dict[str, Any] | None:
     """Where the device is. fresh=True asks the iPhone for a new GPS fix (costs a little battery)."""
     _cls, exc = _lib()
     try:
-        mgr = api.devices
+        mgr = _device_manager(api)
         if hasattr(mgr, "refresh"):
             mgr.refresh(locate=fresh)
         elif hasattr(mgr, "refresh_client"):  # older pyicloud
@@ -163,7 +164,7 @@ def locate(api: Any, device_id: str, fresh: bool) -> dict[str, Any] | None:
         if getattr(err, "code", None) in (401, 403, 421, 450):
             raise SignInNeeded from err
         raise
-    for dev in _iter_devices(api):
+    for dev in _iter_devices(api, mgr):
         d = _data(dev)
         if d.get("id") != device_id:
             continue
@@ -184,8 +185,18 @@ def locate(api: Any, device_id: str, fresh: bool) -> dict[str, Any] | None:
     return None
 
 
-def _iter_devices(api: Any):
-    mgr = api.devices
+def _device_manager(api: Any):
+    # pyicloud 2.7's devices property refreshes an existing manager while checking its truthiness.
+    mgr = getattr(api, "_devices", None)
+    return mgr if mgr is not None else api.devices
+
+
+def _iter_devices(api: Any, mgr: Any = None):
+    if mgr is None:
+        mgr = _device_manager(api)
+    devices = getattr(mgr, "devices", None)
+    if isinstance(devices, Mapping):
+        return list(devices.values())
     try:
         return list(mgr)
     except TypeError:
@@ -193,10 +204,13 @@ def _iter_devices(api: Any):
 
 
 def _data(dev: Any) -> dict[str, Any]:
+    content = getattr(dev, "_content", None)
+    if isinstance(content, dict):
+        return content
     d = getattr(dev, "data", None)
     if isinstance(d, dict):
         return d
-    return getattr(dev, "_content", {}) or {}
+    return {}
 
 
 def _drop_password(api: Any) -> None:

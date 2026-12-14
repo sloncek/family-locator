@@ -41,6 +41,11 @@ Location history is stored locally in `family_locator/points.db`, with 90 days' 
 default. The directory is restricted to 0700 and database file to 0600. The database, HA member
 storage (including keys) and Apple sessions are not application-encrypted at rest. Protect disks,
 accounts and backups. Deletion of rows does not guarantee forensic erasure of pages, WAL or backups.
+The integration records IDs of Nabu Casa cloudhooks it resolves. When deletion fails or cloud
+sign-in is unavailable, the ID is retained for automatic retry during housekeeping after cloud
+sign-in becomes available. Deferred cleanup does not undo a successful phone or Find My setup.
+Failed cleanup is reported. A cloudhook created before this tracking was added and not subsequently
+resolved cannot be distinguished from an external-only URL while cloud sign-in is unavailable.
 
 The card caches calculated routes and addresses in memory only. On loading, it deletes persistent
 `fl.snap.*` and `fl.geo.*` caches left by older versions. Other HA browser caches are independent.

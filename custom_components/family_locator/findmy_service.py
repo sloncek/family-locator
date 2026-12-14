@@ -79,17 +79,20 @@ class FindMyService:
         return self.fl.data.setdefault("fm_links", {})
 
     # ---------- lifecycle ----------
-    def load(self) -> None:
+    def load(self) -> list[str]:
         now = time.time()
+        expired_hooks = []
         for token, link in list(self.links.items()):
             if link["expires"] > now and not link.get("used") and link["member"] in self.fl.members:
                 self._register(token)
             else:
                 self.links.pop(token)
+                expired_hooks.append(_hook(token))
         for mid, p in self.fl.last.items():
             if p.get("trig") not in ("findmy", "tracker"):
                 self._ot_last[mid] = p["tst"]
                 self._ot_pt[mid] = p
+        return expired_hooks
 
     async def async_cleanup_startup(self) -> None:
         await self.hass.async_add_executor_job(_clean_pending_folders, self.base)
@@ -99,20 +102,40 @@ class FindMyService:
             webhook.async_unregister(self.hass, _hook(token))
 
     # ---------- links ----------
-    async def async_create_link(self, mid: str, mode: str, hours: int = LINK_HOURS) -> dict[str, Any]:
-        async with lifecycle.member_lock(self.fl, mid):
-            return await lifecycle.async_finish(self._async_create_link_locked(mid, mode, hours))
-
-    async def _async_create_link_locked(self, mid: str, mode: str, hours: int = LINK_HOURS) -> dict[str, Any]:
-        """A setup link for just the Find My step. mode: backup (OwnTracks stays) or only."""
-        for token, link in list(self.links.items()):
-            if link["member"] == mid:
-                await self._drop(token)
+    async def async_prepare_link(self) -> tuple[str, str]:
         token = secrets.token_urlsafe(18)
-        self.links[token] = {"member": mid, "mode": mode, "expires": int(time.time() + hours * 3600), "used": False, "tries": 0}
-        self._register(token)
-        await self.fl.async_save()
-        return {"token": token, "url": await self.fl.async_public_url(_hook(token)),
+        try:
+            return token, await self.fl.async_public_url(_hook(token))
+        except Exception as err:
+            try:
+                await self.fl.async_cleanup_prepared(None, token)
+            except Exception as cleanup_err:
+                raise ExceptionGroup("Find My preparation and cleanup failed", [err, cleanup_err]) from err
+            raise
+
+    async def async_create_link(self, mid: str, mode: str, hours: int = LINK_HOURS,
+                                prepared: tuple[str, str] | None = None) -> dict[str, Any]:
+        async with lifecycle.member_lock(self.fl, mid):
+            return await lifecycle.async_finish(self._async_create_link_locked(mid, mode, hours, prepared))
+
+    async def _async_create_link_locked(self, mid: str, mode: str, hours: int = LINK_HOURS,
+                                        prepared: tuple[str, str] | None = None) -> dict[str, Any]:
+        """A setup link for just the Find My step. mode: backup (OwnTracks stays) or only."""
+        token, url = prepared or await self.async_prepare_link()
+        try:
+            for old_token, link in list(self.links.items()):
+                if link["member"] == mid:
+                    await self._drop(old_token)
+            self.links[token] = {"member": mid, "mode": mode, "expires": int(time.time() + hours * 3600), "used": False, "tries": 0}
+            self._register(token)
+            await self.fl.async_save()
+        except Exception as err:
+            try:
+                await self.fl.async_cleanup_prepared(None, token)
+            except Exception as cleanup_err:
+                raise ExceptionGroup("Find My link creation and cleanup failed", [err, cleanup_err]) from err
+            raise
+        return {"token": token, "url": url,
                 "expires": self.links[token]["expires"], "member": mid}
 
     async def async_link_url(self, token: str) -> str:
@@ -122,11 +145,12 @@ class FindMyService:
         self.links.pop(token, None)
         webhook.async_unregister(self.hass, _hook(token))
 
-    async def _drop(self, token: str) -> None:
+    async def _drop(self, token: str, *, defer_errors: bool = False) -> None:
         self._unlink(token)
+        self.fl._mark_cloudhook_cleanup(_hook(token))
         await self.fl.async_save()
         await self._discard_pending(token)
-        await self.fl._delete_cloudhook(_hook(token))
+        await self.fl._delete_cloudhook(_hook(token), defer_errors=defer_errors)
 
     async def _discard_pending(self, token: str) -> None:
         await self.hass.async_add_executor_job(fm.forget, self.base, f"pending_{token}")
@@ -310,7 +334,7 @@ class FindMyService:
             await self.fl._async_set_source_locked(mid, SOURCE_FINDMY)
         link["used"] = True
         self._pending.pop(token, None)
-        await self._drop(token)
+        await self._drop(token, defer_errors=True)
         await self.fl.async_save()
         async_dispatcher_send(self.hass, SIGNAL_MEMBER_UPDATED.format(mid))
         # The page shows messages as plain text, so nothing here is HTML.

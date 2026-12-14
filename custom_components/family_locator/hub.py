@@ -13,6 +13,7 @@ import secrets
 import time
 import zlib
 from collections import deque
+from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
 from urllib.parse import quote
@@ -101,6 +102,16 @@ MOVE_CFG = {
 }
 
 
+class SourceInUse(Exception):
+    """A tracker is already assigned to another member."""
+
+
+@dataclass
+class MemberAddRollback:
+    recent: deque | None = None
+    device_id: str | None = None
+
+
 class FamilyLocator:
     """The running Family Locator service."""
 
@@ -125,6 +136,8 @@ class FamilyLocator:
         self.findmy: FindMyService | None = None
         self._src_unsub = None
         self._sources: dict[str, str] = {}  # tracker entity -> member, for people not located by OwnTracks
+        self._source_versions: dict[str, int] = {}
+        self._cloudhook_deferred: set[str] = set()
         # Driving reports: end time of the last event fired per member and kind (no repeats),
         # this week's totals for the sensors, and who has new points since those were worked out.
         self._ev_last: dict[str, dict[str, int]] = {}
@@ -170,6 +183,8 @@ class FamilyLocator:
                 "access": stored.get("access", {}),
                 "hidden": stored.get("hidden", []),
                 "fm_links": stored.get("fm_links", {}),
+                "known_cloudhooks": stored.get("known_cloudhooks", []),
+                "pending_cloudhook_deletions": stored.get("pending_cloudhook_deletions", []),
             }
         await self.hass.async_add_executor_job(self.db.prune, self.retention_days)
         for mid, m in self.members.items():
@@ -180,14 +195,18 @@ class FamilyLocator:
             pts = await self.hass.async_add_executor_job(self.db.recent, mid, 900)
             self._recent[mid] = deque(pts, maxlen=200)
         now = time.time()
+        expired_hooks = []
         self._stats_dirty = set(self.members)  # sensors get this week's totals on the first tick
         for token, inv in list(self.data["invites"].items()):
             if inv["expires"] > now and not inv.get("used"):
                 self._register_invite_hook(token)
             else:
                 self.data["invites"].pop(token)
+                expired_hooks.append(_invite_hook_id(token))
         self.findmy = FindMyService(self)
-        self.findmy.load()
+        expired_hooks.extend(self.findmy.load())
+        for hook in expired_hooks:
+            self._mark_cloudhook_cleanup(hook)
         await self.findmy.async_cleanup_startup()
         self._listen_sources()
         await self._save()
@@ -224,6 +243,11 @@ class FamilyLocator:
 
     async def async_housekeeping(self) -> None:
         """Expire invites, prune old points, end finished live-watch sessions."""
+        for hook in list(self.data.get("pending_cloudhook_deletions", [])):
+            try:
+                await self._delete_cloudhook(hook)
+            except Exception:  # noqa: BLE001 - keep the persisted retry for the next tick
+                _LOGGER.warning("Cloudhook cleanup failed; it will be retried")
         now = time.time()
         changed = False
         for token, inv in list(self.data["invites"].items()):
@@ -404,23 +428,89 @@ class FamilyLocator:
     # ---------- URLs ----------
     async def async_public_url(self, webhook_id: str) -> str:
         """Public URL for a webhook: Nabu Casa cloudhook, else the external URL."""
+        cloud_url = None
         try:
             from homeassistant.components import cloud  # noqa: PLC0415
 
             if "cloud" in self.hass.config.components and cloud.async_active_subscription(self.hass):
-                return await cloud.async_get_or_create_cloudhook(self.hass, webhook_id)
+                cloud_url = await cloud.async_get_or_create_cloudhook(self.hass, webhook_id)
         except Exception:  # noqa: BLE001
             _LOGGER.debug("Cloudhook not available, using external URL", exc_info=True)
+        if cloud_url is not None:
+            known = self.data.setdefault("known_cloudhooks", [])
+            if webhook_id not in known:
+                known.append(webhook_id)
+                await self._save()
+            return cloud_url
         base = get_url(self.hass, allow_internal=False, allow_ip=False, require_ssl=True, prefer_external=True)
         return f"{base}{webhook.async_generate_path(webhook_id)}"
 
-    async def _delete_cloudhook(self, webhook_id: str) -> None:
-        if "cloud" not in self.hass.config.components:
-            return
-        from homeassistant.components import cloud  # noqa: PLC0415
+    async def _delete_cloudhook(self, webhook_id: str, *, defer_errors: bool = False) -> None:
+        cloud = None
+        if "cloud" in self.hass.config.components:
+            from homeassistant.components import cloud as cloud_component  # noqa: PLC0415
 
-        if cloud.async_is_logged_in(self.hass):
-            await cloud.async_delete_cloudhook(self.hass, webhook_id)
+            cloud = cloud_component
+        if cloud is None or not cloud.async_is_logged_in(self.hass):
+            if webhook_id in self.data.get("known_cloudhooks", []):
+                if webhook_id not in self._cloudhook_deferred:
+                    _LOGGER.warning("Cloudhook cleanup deferred until Home Assistant Cloud is available")
+                    self._cloudhook_deferred.add(webhook_id)
+                await self._queue_cloudhook_cleanup(webhook_id)
+            return
+
+        self._cloudhook_deferred.discard(webhook_id)
+        try:
+            try:
+                await cloud.async_delete_cloudhook(self.hass, webhook_id)
+            except ValueError as err:
+                hooks = self.hass.data[cloud.DATA_CLOUD].client.cloudhooks
+                if str(err) != "Hook is not enabled for the cloud." or webhook_id in hooks:
+                    raise
+        except Exception as err:
+            try:
+                await self._queue_cloudhook_cleanup(webhook_id)
+                if defer_errors:
+                    # Confirm persistence even when this ID was already queued in memory.
+                    await self._save()
+            except Exception as storage_err:
+                _LOGGER.error("Cloudhook cleanup retry persistence failed: %s", type(storage_err).__name__)
+                raise
+            if not defer_errors:
+                raise
+            reason = type(err).__name__
+            if isinstance(err, OSError) and err.errno is not None:
+                reason += f" (errno {err.errno})"
+            _LOGGER.warning("Cloudhook cleanup failed: %s; retry persisted", reason)
+            return
+        changed = False
+        pending = self.data.get("pending_cloudhook_deletions", [])
+        if webhook_id in pending:
+            pending.remove(webhook_id)
+            if not pending:
+                self.data.pop("pending_cloudhook_deletions", None)
+            changed = True
+        known = self.data.get("known_cloudhooks", [])
+        if webhook_id in known:
+            known.remove(webhook_id)
+            if not known:
+                self.data.pop("known_cloudhooks", None)
+            changed = True
+        if changed:
+            await self._save()
+
+    async def _queue_cloudhook_cleanup(self, webhook_id: str) -> None:
+        pending = self.data.setdefault("pending_cloudhook_deletions", [])
+        if webhook_id not in pending:
+            pending.append(webhook_id)
+            await self._save()
+
+    def _mark_cloudhook_cleanup(self, webhook_id: str) -> None:
+        """Record a known hook alongside the local removal in the next save."""
+        if webhook_id in self.data.get("known_cloudhooks", []):
+            pending = self.data.setdefault("pending_cloudhook_deletions", [])
+            if webhook_id not in pending:
+                pending.append(webhook_id)
 
     # ---------- where each person's location comes from ----------
     # Idea and approach from Family Map by woody4165 (github.com/VicB3C/family-map), a project derived
@@ -445,7 +535,9 @@ class FamilyLocator:
 
     def source_candidates(self, mid: str) -> list[dict[str, Any]]:
         """What could locate this person: their OwnTracks phone, and the GPS trackers on their Home Assistant person."""
-        m = self.members[mid]
+        return self._source_candidates(mid, self.members[mid])
+
+    def _source_candidates(self, mid: str, m: dict[str, Any]) -> list[dict[str, Any]]:
         out = [{
             "id": SOURCE_OWNTRACKS, "kind": "owntracks", "name": "OwnTracks",
             "ready": bool(m.get("connected")), "encrypted": True,
@@ -485,6 +577,12 @@ class FamilyLocator:
         Their trips so far stay where they are, whichever source recorded them.
         """
         m = self.members[mid]
+        # Keep the ownership check and assignment below in one event-loop turn.
+        if source.startswith("device_tracker.") and any(
+            oid != mid and self.source_of(other) == source for oid, other in self.members.items()
+        ):
+            raise SourceInUse(source)
+        self._source_versions[mid] = self._source_versions.get(mid, 0) + 1
         if source != SOURCE_OWNTRACKS:
             self._set_mode(mid, MODE_SIGNIFICANT)  # don't leave their OwnTracks phone in live mode
         self.watch_until.pop(mid, None)
@@ -512,15 +610,18 @@ class FamilyLocator:
         old, new = event.data["old_state"], event.data["new_state"]
         mid = self._sources.get(event.data["entity_id"])
         # Coming back from unavailable is an old position restored at startup, not a new fix.
-        if mid and new and old and old.state != "unavailable":
-            self.hass.async_create_task(self._tracker_point(mid, new))
+        if mid and new and old and old.state != "unavailable" and (member := self.members.get(mid)):
+            version = self._source_versions.get(mid, 0)
+            self.hass.async_create_task(self._tracker_point(mid, new, member, version))
 
-    async def _tracker_point(self, mid: str, st: State) -> None:
+    async def _tracker_point(self, mid: str, st: State, member: dict[str, Any], version: int) -> None:
         async with lifecycle.member_lock(self, mid):
-            await lifecycle.async_finish(self._tracker_point_locked(mid, st))
+            if self.members.get(mid) is member and self._source_versions.get(mid, 0) == version:
+                await lifecycle.async_finish(self._tracker_point_locked(mid, st))
 
     async def _tracker_point_locked(self, mid: str, st: State) -> None:
-        if mid not in self.members or st.state in ("unknown", "unavailable"):
+        m = self.members.get(mid)
+        if not m or self.source_of(m) != st.entity_id or st.state in ("unknown", "unavailable"):
             return
         a = st.attributes
         if a.get("latitude") is None or a.get("longitude") is None:
@@ -529,7 +630,6 @@ class FamilyLocator:
         tst = int(seen or time.time())
         lat, lon = _num(a.get("latitude")), _num(a.get("longitude"))
         vel = None
-        m = self.members[mid]
         if (m.get("source_kind") or self.source_kind(self.source_of(m))) == "app":
             speed = _num(a.get("speed"))  # m/s from the Home Assistant app; Google Maps has none
             vel = speed * 3.6 if speed is not None else None
@@ -548,7 +648,8 @@ class FamilyLocator:
             async_dispatcher_send(self.hass, SIGNAL_MEMBER_UPDATED.format(mid))
 
     # ---------- members & invites ----------
-    async def async_add_member(self, name: str, kid: bool = False, person: str | None = None) -> dict[str, Any]:
+    async def async_add_member(self, name: str, kid: bool = False, person: str | None = None,
+                               rollback: MemberAddRollback | None = None) -> dict[str, Any]:
         base = slugify(name) or "member"
         mid, n = base, 2
         while mid in self.members:
@@ -568,10 +669,29 @@ class FamilyLocator:
             "enc_key": new_key(),
             "enc_on": False,
         }
+        previous_recent = self._recent.get(mid)
+        if rollback is not None:
+            rollback.recent = previous_recent
+            device = dr.async_get(self.hass).async_get_device_by_identifier((DOMAIN, mid), self.entry.entry_id)
+            rollback.device_id = device.id if device else None
         self.members[mid] = m
         self._recent[mid] = deque(maxlen=200)
-        self._register_member_hook(mid, m)
-        await self._save()
+        registered = False
+        try:
+            self._register_member_hook(mid, m)
+            registered = True
+            await self._save()
+        except BaseException:
+            if self.members.get(mid) is m:
+                self.members.pop(mid)
+                if previous_recent is None:
+                    self._recent.pop(mid, None)
+                else:
+                    self._recent[mid] = previous_recent
+                if registered:
+                    webhook.async_unregister(self.hass, m["webhook_id"])
+                await lifecycle.async_finish(self._save())
+            raise
         async_dispatcher_send(self.hass, SIGNAL_MEMBER_ADDED, mid)
         return m
 
@@ -600,7 +720,9 @@ class FamilyLocator:
         if delete_history:
             await self.hass.async_add_executor_job(self.db.delete_member, mid)
         m = self.members.pop(mid)
+        self._source_versions.pop(mid, None)
         webhook.async_unregister(self.hass, m["webhook_id"])
+        self._mark_cloudhook_cleanup(m["webhook_id"])
         for token, inv in list(self.data["invites"].items()):
             if inv["member"] == mid:
                 await self._drop_invite(token)
@@ -613,30 +735,117 @@ class FamilyLocator:
         if dev := reg.async_get_device(identifiers={(DOMAIN, mid)}):
             reg.async_remove_device(dev.id)
 
-    async def async_create_invite(self, mid: str, hours: int = INVITE_HOURS, findmy_backup: bool = False) -> dict[str, Any]:
+    async def async_discard_new_member(self, mid: str, member: dict[str, Any],
+                                       invite_token: str | None, findmy_token: str | None,
+                                       rollback: MemberAddRollback) -> None:
+        """Rollback only the member and links created by a failed add."""
+        async with lifecycle.member_lock(self, mid):
+            await lifecycle.async_finish(self._async_discard_new_member_locked(
+                mid, member, invite_token, findmy_token, rollback,
+            ))
+
+    async def _async_discard_new_member_locked(self, mid: str, member: dict[str, Any],
+                                               invite_token: str | None, findmy_token: str | None,
+                                               rollback: MemberAddRollback) -> None:
+        if self.members.get(mid) is not member:
+            return
+        if invite_token and invite_token in self.data["invites"]:
+            self.data["invites"].pop(invite_token)
+            webhook.async_unregister(self.hass, _invite_hook_id(invite_token))
+        if findmy_token and self.findmy and findmy_token in self.findmy.links:
+            self.findmy._unlink(findmy_token)
+        self.members.pop(mid)
+        self._source_versions.pop(mid, None)
+        if rollback.recent is None:
+            self._recent.pop(mid, None)
+        else:
+            self._recent[mid] = rollback.recent
+        webhook.async_unregister(self.hass, member["webhook_id"])
+        try:
+            await self._save()
+        finally:
+            self._listen_sources()
+            async_dispatcher_send(self.hass, SIGNAL_MEMBER_UPDATED.format(mid))
+            reg = dr.async_get(self.hass)
+            if (dev := reg.async_get_device_by_identifier((DOMAIN, mid), self.entry.entry_id)) and dev.id != rollback.device_id:
+                reg.async_remove_device(dev.id)
+        if findmy_token and self.findmy:
+            await self.findmy._discard_pending(findmy_token)
+
+    async def async_prepare_invite(self, findmy_backup: bool = False) -> tuple[str, str, tuple[str, str] | None]:
+        token = secrets.token_urlsafe(18)
+        try:
+            url = await self.async_public_url(_invite_hook_id(token))
+            findmy = await self.findmy.async_prepare_link() if findmy_backup and self.findmy else None
+        except Exception as err:
+            try:
+                await self.async_cleanup_prepared(token, None)
+            except Exception as cleanup_err:
+                raise ExceptionGroup("Invitation preparation and cleanup failed", [err, cleanup_err]) from err
+            raise
+        return token, url, findmy
+
+    async def async_cleanup_prepared(self, invite_token: str | None, findmy_token: str | None) -> None:
+        """Discard newly prepared links and attempt every associated cloudhook cleanup."""
+        errors: list[Exception] = []
+        changed = False
+        if invite_token and invite_token in self.data["invites"]:
+            self.data["invites"].pop(invite_token)
+            webhook.async_unregister(self.hass, _invite_hook_id(invite_token))
+            changed = True
+        if findmy_token and self.findmy and findmy_token in self.findmy.links:
+            self.findmy._unlink(findmy_token)
+            changed = True
+        if changed:
+            try:
+                await self._save()
+            except Exception as err:
+                errors.append(err)
+        if findmy_token and self.findmy:
+            try:
+                await self.findmy._discard_pending(findmy_token)
+            except Exception as err:
+                errors.append(err)
+        for hook in ([_invite_hook_id(invite_token)] if invite_token else []) + (
+            [f"flfm_{findmy_token}"] if findmy_token else []
+        ):
+            try:
+                await self._delete_cloudhook(hook)
+            except Exception as err:
+                errors.append(err)
+        if errors:
+            raise ExceptionGroup("Prepared link cleanup failed", errors)
+
+    async def async_create_invite(self, mid: str, hours: int = INVITE_HOURS, findmy_backup: bool = False,
+                                  prepared: tuple[str, str, tuple[str, str] | None] | None = None) -> dict[str, Any]:
         async with lifecycle.member_lock(self, mid):
             return await lifecycle.async_finish(
-                self._async_create_invite_locked(mid, hours, findmy_backup)
+                self._async_create_invite_locked(mid, hours, findmy_backup, prepared)
             )
 
-    async def _async_create_invite_locked(self, mid: str, hours: int, findmy_backup: bool) -> dict[str, Any]:
+    async def _async_create_invite_locked(self, mid: str, hours: int, findmy_backup: bool,
+                                         prepared: tuple[str, str, tuple[str, str] | None] | None = None) -> dict[str, Any]:
         """New one-time setup link. Re-inviting also rotates the phone's secret."""
         m = self.members[mid]
-        for token, inv in list(self.data["invites"].items()):
-            if inv["member"] == mid:
-                await self._drop_invite(token)
-        # Rotate even if a setup link was opened but the phone never connected.
-        await self._rotate_phone_locked(mid)
-        # The setup-page request omits the key fragment; the administrator API response
-        # still contains it and must travel over a trusted connection (see SECURITY.md).
-        token = secrets.token_urlsafe(18)
-        inv = {"member": mid, "created": int(time.time()), "expires": int(time.time() + hours * 3600), "used": False}
-        if findmy_backup and self.findmy:
-            inv["fm"] = (await self.findmy._async_create_link_locked(mid, "backup", hours))["token"]
-        self.data["invites"][token] = inv
-        self._register_invite_hook(token)
-        await self._save()
-        url = await self.async_public_url(_invite_hook_id(token))
+        token, url, fm_prepared = prepared or await self.async_prepare_invite(findmy_backup)
+        try:
+            for old_token, inv in list(self.data["invites"].items()):
+                if inv["member"] == mid:
+                    await self._drop_invite(old_token)
+            # Rotate even if a setup link was opened but the phone never connected.
+            await self._rotate_phone_locked(mid)
+            inv = {"member": mid, "created": int(time.time()), "expires": int(time.time() + hours * 3600), "used": False}
+            if findmy_backup and self.findmy:
+                inv["fm"] = (await self.findmy._async_create_link_locked(mid, "backup", hours, fm_prepared))["token"]
+            self.data["invites"][token] = inv
+            self._register_invite_hook(token)
+            await self._save()
+        except Exception as err:
+            try:
+                await self.async_cleanup_prepared(token, fm_prepared[0] if fm_prepared else None)
+            except Exception as cleanup_err:
+                raise ExceptionGroup("Invitation creation and cleanup failed", [err, cleanup_err]) from err
+            raise
         return {"token": token, "url": f"{url}#k={m['enc_key']}", "expires": inv["expires"], "member": mid}
 
     async def _rotate_phone(self, mid: str) -> None:
@@ -648,6 +857,7 @@ class FamilyLocator:
         old_webhook_id = m["webhook_id"]
         webhook.async_unregister(self.hass, old_webhook_id)
         m.update(webhook_id=secrets.token_hex(24), enc_key=new_key(), enc_on=False, connected=False)
+        self._mark_cloudhook_cleanup(old_webhook_id)
         self._pending.pop(mid, None)
         self._hook_requests.pop(mid, None)
         self._seen_payloads.pop(mid, None)
@@ -668,26 +878,46 @@ class FamilyLocator:
         for token, inv in invites:
             self.data["invites"].pop(token, None)
             webhook.async_unregister(self.hass, _invite_hook_id(token))
+            self._mark_cloudhook_cleanup(_invite_hook_id(token))
             if inv.get("fm") and self.findmy:
                 self.findmy._unlink(inv["fm"])
                 findmy_tokens.append(inv["fm"])
+                self._mark_cloudhook_cleanup(f"flfm_{inv['fm']}")
         await self._save()
+        errors: list[Exception] = []
         if invites:
-            await self._rotate_phone_locked(mid)
+            try:
+                await self._rotate_phone_locked(mid)
+            except Exception as err:
+                errors.append(err)
         for token in findmy_tokens:
-            await self.findmy._discard_pending(token)
-            await self._delete_cloudhook(f"flfm_{token}")
+            try:
+                await self.findmy._discard_pending(token)
+            except Exception as err:
+                errors.append(err)
+            try:
+                await self._delete_cloudhook(f"flfm_{token}")
+            except Exception as err:
+                errors.append(err)
         for token, _inv in invites:
-            await self._delete_cloudhook(_invite_hook_id(token))
+            try:
+                await self._delete_cloudhook(_invite_hook_id(token))
+            except Exception as err:
+                errors.append(err)
+        if len(errors) == 1:
+            raise errors[0]
+        if errors:
+            raise ExceptionGroup("Invitation revocation cleanup failed", errors)
 
-    async def _drop_invite(self, token: str) -> None:
+    async def _drop_invite(self, token: str, *, defer_errors: bool = False) -> None:
         inv = self.data["invites"].pop(token, None)
         hook = _invite_hook_id(token)
         webhook.async_unregister(self.hass, hook)
+        self._mark_cloudhook_cleanup(hook)
         await self._save()
         if inv and inv.get("fm") and self.findmy:
-            await self.findmy._drop(inv["fm"])
-        await self._delete_cloudhook(hook)
+            await self.findmy._drop(inv["fm"], defer_errors=defer_errors)
+        await self._delete_cloudhook(hook, defer_errors=defer_errors)
 
     @callback
     def _register_member_hook(self, mid: str, m: dict[str, Any]) -> None:
@@ -714,12 +944,44 @@ class FamilyLocator:
         mid = inv["member"]
         m = self.members[mid]
         webhook_id = m["webhook_id"]
-        url = await self.async_public_url(webhook_id)
-        fm_url = None
-        fm_token = inv.get("fm")
-        fm_link = self.findmy.links.get(fm_token) if fm_token and self.findmy else None
-        if fm_link:
-            fm_url = await self.findmy.async_link_url(fm_token)
+        return await lifecycle.async_finish(
+            self._render_invite_page(mid, m, token, inv, webhook_id, ua, lang)
+        )
+
+    async def _render_invite_page(self, mid: str, m: dict[str, Any], token: str,
+                                  inv: dict[str, Any], webhook_id: str, ua: str, lang: str) -> web.Response:
+        fm_token = None
+        fm_link = None
+        try:
+            url = await self.async_public_url(webhook_id)
+            fm_url = None
+            fm_token = inv.get("fm")
+            fm_link = self.findmy.links.get(fm_token) if fm_token and self.findmy else None
+            if fm_link:
+                fm_url = await self.findmy.async_link_url(fm_token)
+        finally:
+            async with lifecycle.member_lock(self, mid):
+                obsolete_hooks = []
+                if (webhook_id in self.data.get("known_cloudhooks", [])
+                        and not any(member.get("webhook_id") == webhook_id for member in self.members.values())):
+                    obsolete_hooks.append(webhook_id)
+                if fm_token and self.findmy:
+                    current_link = self.findmy.links.get(fm_token)
+                    if (f"flfm_{fm_token}" in self.data.get("known_cloudhooks", [])
+                            and (not current_link or current_link.get("used")
+                                 or current_link["expires"] <= time.time()
+                                 or current_link["member"] not in self.members)):
+                        obsolete_hooks.append(f"flfm_{fm_token}")
+                errors = []
+                for hook in obsolete_hooks:
+                    try:
+                        await self._delete_cloudhook(hook)
+                    except Exception as err:
+                        errors.append(err)
+                if len(errors) == 1:
+                    raise errors[0]
+                if errors:
+                    raise ExceptionGroup("Setup page cloudhook cleanup failed", errors)
         if (self.data["invites"].get(token) is not inv or inv.get("used")
                 or inv["expires"] <= time.time() or self.members.get(mid) is not m
                 or m.get("webhook_id") != webhook_id
@@ -871,7 +1133,7 @@ class FamilyLocator:
                 if inv["member"] == mid:
                     inv["used"] = True
                     inv.pop("fm", None)
-                    await self._drop_invite(token)
+                    await self._drop_invite(token, defer_errors=True)
             changed = True
         if changed:
             await self._save()
