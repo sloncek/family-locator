@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.3 (hardened fork)
+
+- Update to upstream 0.8.3, retaining encrypted OwnTracks, permission checks, private map defaults and lifecycle protections.
+- Renew trusted Apple sessions by token when possible. Apple passwords are never intentionally stored.
+- Limit saved place addresses and tag metadata to administrator responses.
+
 ## 0.7.0 (hardened fork)
 
 - Require Home Assistant 2026.10.4 or newer and align tested shared dependencies with that release.

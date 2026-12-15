@@ -261,3 +261,30 @@ async def test_unknown_member_says_so(hass, family):
 
     with pytest.raises(ServiceValidationError, match="mom"):
         await hass.services.async_call(DOMAIN, "test_crash_alert", {"member": "Mom"}, blocking=True)
+
+
+async def test_setup_config_has_a_follow_region(hass, family):
+    """The phone config includes a +follow region with a radius, so iPhone drives report every ~35 s."""
+    fl, _kid = family
+    m = next(iter(fl.members.values()))
+    cfg = fl.owntracks_config(m, "https://example.com/hook")
+    assert cfg["waypoints"] == []  # public setup must not reveal locations
+    waypoints = fl._waypoints()  # sent only in the authenticated encrypted reply
+    follow = [w for w in waypoints if w["desc"] == "+follow"]
+    assert len(follow) == 1
+    assert follow[0]["rad"] >= 100
+    assert follow[0]["lat"] == hass.config.latitude and follow[0]["lon"] == hass.config.longitude
+    tsts = [w["tst"] for w in waypoints]
+    assert len(tsts) == len(set(tsts))      # OwnTracks keys waypoints by tst
+
+
+async def test_place_and_tag_metadata_is_admin_only(hass, hass_ws_client, hass_admin_user, family):
+    fl, kid = family
+    fl.data["places"] = {"zone.home": {"address": "Private address"}}
+    fl.data["things"] = [{"entity_id": "device_tracker.test", "name": "Private tag", "kind": "tag"}]
+    admin = await _client(hass, hass_ws_client, hass_admin_user)
+    result = (await _call(admin, type="family_locator/members"))["result"]
+    assert result["places"] == fl.data["places"] and result["things"] == fl.data["things"]
+    ws = await _client(hass, hass_ws_client, kid)
+    result = (await _call(ws, type="family_locator/members"))["result"]
+    assert result["places"] == {} and result["things"] == []

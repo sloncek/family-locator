@@ -56,9 +56,12 @@ def mph(p: dict[str, Any]) -> float | None:
     if v is None:
         return None
     try:
-        return max(0.0, float(v)) * KMH_TO_MPH   # iPhone sends -1 for "unknown"
+        v = float(v)
     except (TypeError, ValueError):
         return None
+    if v < 0:
+        return None  # OwnTracks sends -1 for "unknown": missing, not 0 mph (a false hard brake, #68)
+    return v * KMH_TO_MPH
 
 
 def _good(p: dict[str, Any]) -> bool:
@@ -135,11 +138,14 @@ def detect_events(pts: list[dict[str, Any]], speeding_mph: float = DEFAULT_SPEED
     """Speeding episodes, hard braking and rapid acceleration. `pts` sorted by tst."""
     events: list[dict[str, Any]] = []
 
-    # Speeding: points at or over the threshold, joined across short dips.
+    # Speeding: points at or over the threshold, joined across short dips. Only time actually over the
+    # threshold counts toward the 10-second minimum, so two short bursts with a dip between them aren't a
+    # sustained stretch (#68); the event still runs from the first to the last fast point.
     ep: list[dict[str, Any]] = []
+    over = 0.0
 
     def close() -> None:
-        if len(ep) >= 2 and ep[-1]["tst"] - ep[0]["tst"] >= SPEEDING_MIN_S:
+        if len(ep) >= 2 and over >= SPEEDING_MIN_S:
             peak = max(ep, key=lambda q: mph(q) or 0)
             events.append({
                 "kind": "speeding", "tst": int(ep[0]["tst"]), "end": int(ep[-1]["tst"]),
@@ -148,14 +154,21 @@ def detect_events(pts: list[dict[str, Any]], speeding_mph: float = DEFAULT_SPEED
                 "lat": peak["lat"], "lon": peak["lon"],
             })
 
+    prev_fast = False
     for p in pts:
         v = mph(p)
-        if v is None or not _good(p) or v < speeding_mph:
+        if v is None or not _good(p):
+            continue  # unknown speed or a poor fix: neither over nor under
+        if v < speeding_mph:
+            prev_fast = False
             continue
         if ep and p["tst"] - ep[-1]["tst"] > SPEEDING_JOIN_S:
             close()
-            ep = []
+            ep, over = [], 0.0
+        if ep and prev_fast:
+            over += p["tst"] - ep[-1]["tst"]
         ep.append(p)
+        prev_fast = True
     close()
 
     # Hard braking and rapid acceleration: speed change between two close, accurate points.

@@ -27,6 +27,10 @@ class SignInNeeded(Exception):
     """Apple wants the person to sign in again (the session expired or was revoked)."""
 
 
+class SessionStale(Exception):
+    """Apple's short-lived web session ran out. Renew it from the saved token (no password, no code)."""
+
+
 class SignInFailed(Exception):
     """The sign-in didn't work. The message is safe to show the person."""
 
@@ -115,20 +119,52 @@ def check_code(api: Any, code: str) -> bool:
 
 
 def resume(apple_id: str, folder: str) -> Any:
-    """Pick up the saved session, without a password. Raises SignInNeeded if Apple ended it."""
+    """Pick up the saved session, without a password. Raises SignInNeeded only if Apple really ended it.
+
+    Apple's sign-in has two parts: a short-lived web session (cookies that run out within about a day)
+    and a long-lived session token from "keep me signed in" plus the trust token from the 6-digit code,
+    which last for weeks. pyicloud's authenticate() only reuses the web session; once that runs out it
+    wants the password, which we never keep. So before asking the person to sign in again, renew the
+    web session from the long-lived token, as icloud.com itself does. Only if Apple refuses that too
+    (they signed out, changed their password, removed the trusted browser, or the trust ran out) is a new
+    sign-in needed.
+    """
     _cls, exc = _lib()
     api = _service(apple_id, None, folder)
     try:
         api.authenticate()
+        stale = bool(getattr(api, "requires_2fa", False) or getattr(api, "requires_2sa", False))
+    except (exc.PyiCloud2FARequiredException, exc.PyiCloudFailedLoginException):
+        stale = True
+    except exc.PyiCloudAPIResponseException as err:
+        if getattr(err, "code", None) not in (401, 403, 409, 421, 450):
+            raise  # Apple hiccup (5xx, timeout): try again later, keep the session
+        stale = True
+    if stale:
+        _renew(api, exc)
+    return api
+
+
+def _renew(api: Any, exc: Any) -> None:
+    """Renew the web session from the saved long-lived token. Raises SignInNeeded if Apple says no."""
+    renew = getattr(api, "_authenticate_with_token", None)
+    data = getattr(getattr(api, "session", None), "data", None) or {}
+    if renew is None or not data.get("session_token"):
+        raise SignInNeeded
+    try:
+        renew()
     except (exc.PyiCloud2FARequiredException, exc.PyiCloudFailedLoginException) as err:
         raise SignInNeeded from err
     except exc.PyiCloudAPIResponseException as err:
         if getattr(err, "code", None) in (401, 403, 409, 421, 450):
             raise SignInNeeded from err
         raise
-    if getattr(api, "requires_2fa", False) or getattr(api, "requires_2sa", False):
-        raise SignInNeeded
-    return api
+    if hasattr(api, "_requires_mfa"):
+        try:
+            api._requires_mfa = False  # noqa: SLF001 - the renewed session is trusted
+        except (AttributeError, TypeError):
+            pass
+    _LOGGER.debug("Renewed an Apple web session from the saved token")
 
 
 def devices(api: Any) -> list[dict[str, Any]]:
@@ -158,11 +194,11 @@ def locate(api: Any, device_id: str, fresh: bool) -> dict[str, Any] | None:
             mgr.refresh(locate=fresh)
         elif hasattr(mgr, "refresh_client"):  # older pyicloud
             mgr.refresh_client()
-    except (exc.PyiCloud2FARequiredException, exc.PyiCloudFailedLoginException) as err:
-        raise SignInNeeded from err
+    except (exc.PyiCloud2FARequiredException, exc.PyiCloudFailedLoginException, getattr(exc, "PyiCloudAuthRequiredException", exc.PyiCloudFailedLoginException)) as err:
+        raise SessionStale from err
     except exc.PyiCloudAPIResponseException as err:
         if getattr(err, "code", None) in (401, 403, 421, 450):
-            raise SignInNeeded from err
+            raise SessionStale from err  # the web session ran out: renew it, don't ask them to sign in
         raise
     for dev in _iter_devices(api, mgr):
         d = _data(dev)

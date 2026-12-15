@@ -79,6 +79,7 @@ class MemberTracker(TrackerEntity):
             "watching": info["watching"],
             "platform": info.get("platform"),
             "connected": info["connected"],
+            "motion": info.get("motion"),  # drive, drive_stopped, walk or stop (movement.py)
         }
         if p:
             attrs["last_seen"] = datetime.fromtimestamp(p["tst"], timezone.utc).isoformat()

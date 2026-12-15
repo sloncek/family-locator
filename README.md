@@ -6,12 +6,19 @@
 
 Free and open source. Works with **iPhone and Android** through the free [OwnTracks](https://owntracks.org) app.
 
+**Setting up, or something not working?** The **[troubleshooting and setup guide](docs/troubleshooting.md)** covers setup links, phones that stop reporting, jumpy locations, alerts, iPhone Find My, units and language.
+
 <p align="center">
   <img src="images/hero.jpg" width="49%" alt="Family Locator overview">
   <img src="images/security.jpg" width="49%" alt="Family Locator security">
 </p>
 
-> The family, town and map in every screenshot are made up for the demo.
+<p align="center">
+  <a href="images/family-locator-demo.mp4"><img src="images/demo-preview.gif" width="80%" alt="Family Locator demo video"></a><br>
+  <sub>▶ <a href="images/family-locator-demo.mp4">Watch the 1-minute demo</a> · <a href="images/family-locator-demo-vertical.mp4">vertical version for phones</a></sub>
+</p>
+
+> The family, town and map in every screenshot and video are made up for the demo.
 
 ---
 
@@ -31,6 +38,9 @@ Free and open source. Works with **iPhone and Android** through the free [OwnTra
 | 👶 **Kid accounts** | Kids are tracked but can't change settings or receive the parents' safety alerts. |
 | 🔐 **Permissions per login** | Choose who each login can see, whether they see trip history, and whether they can follow someone live. |
 | 🔗 **2-minute setup** | Send a one-time link. They install OwnTracks and tap Connect. |
+| 🏷️ **Tags and trackers** | Car keys, a backpack or the family car on the same map: any Tile, AirTag, SmartTag or car tracker Home Assistant already sees. |
+| 👣 **Retrace steps** | Turn on "Show all movement" to see every saved point as a line, walks included, for any day and time you pick. |
+| ⚙️ **Your own settings** | The ⋮ menu has settings just for you (miles or kilometres, clock, language, map style, who the map opens on), a check of your family's phones, and what's new. |
 | 🔒 **End-to-end encrypted** | Each location is encrypted on the phone and can only be unlocked by your Home Assistant. |
 
 External location services are off by default. Without them the map has a blank background and
@@ -43,9 +53,14 @@ options to use public map and routing providers; see [SECURITY.md](SECURITY.md).
   <img src="images/alerts.jpg" width="32%" alt="Smart alerts">
 </p>
 <p align="center">
+  <img src="images/menu.jpg" width="32%" alt="The ⋮ menu">
+  <img src="images/retrace.jpg" width="32%" alt="Retrace steps">
+  <img src="images/tags.jpg" width="32%" alt="Tags and trackers">
+</p>
+<p align="center">
   <img src="images/crash.jpg" width="32%" alt="Crash check">
+  <img src="images/findmy.jpg" width="32%" alt="iPhone Find My backup">
   <img src="images/setup.jpg" width="32%" alt="Easy setup">
-  <img src="images/security.jpg" width="32%" alt="Security">
 </p>
 
 ## How private is it?
@@ -58,7 +73,9 @@ options to use public map and routing providers; see [SECURITY.md](SECURITY.md).
 - **No router ports to open.** Phones reach your home over HTTPS through Home Assistant Cloud or a Cloudflare Tunnel.
 - **No ads, no tracking and nothing sold.** The code is open for anyone to check.
 
-The full details, including which free map services see which coordinates, are in **[SECURITY.md](SECURITY.md)**.
+- **What does leave your home:** to show street names, draw trips along roads and estimate drive times, the map asks free public services (OpenStreetMap Nominatim and OSRM) about coordinates, and the map tiles come from Esri and OpenFreeMap. They see the coordinates asked about, never names. Notifications go through Apple's or Google's push service, like any app notification.
+
+The full details, including which service sees what, are in **[SECURITY.md](SECURITY.md)**.
 
 ## How accurate is it?
 
@@ -90,7 +107,14 @@ GPS is only as good as the phone's view of the sky. Inside buildings, a location
 
 ## Install
 
-### With HACS (recommended)
+### Home Assistant 2026.11 and newer: Marketplace (recommended)
+
+1. Go to **Settings → Marketplace → Add from link** and enter `hurrell87/family-locator`.
+2. Connect GitHub if it asks, then install **Family Locator**.
+3. **Restart Home Assistant.**
+4. Go to **Settings → Devices & services → Add integration → Family Locator**.
+
+### Home Assistant 2026.10 and older: HACS
 
 1. In HACS, open the ⋮ menu → **Custom repositories**.
 2. Add `https://github.com/sloncek/family-locator` with type **Integration**.
@@ -123,7 +147,8 @@ map_only: false         # true: just the map, full screen (great on a phone); ad
 layout: auto            # auto: map on top with lists underneath when the card is narrower than 700 px,
                         #   side by side when wider; or stacked / side to always use one
 units: auto             # auto (follows Home Assistant), metric (km/h, km) or imperial (mph, miles)
-language: auto          # auto (each user's Home Assistant language) or de, es, fr, it, nl, pt, pl, sv, da, nb, fi, cs, en
+language: auto          # auto (each user's Home Assistant language) or de, es, fr, it, nl, pt, pl, sv, da, nb, fi, cs, tr, en
+focus: person.leo       # open on one person instead of everyone (a link ending in ?person=leo does the same)
 exclude:                # people never shown on this card
   - person.mqtt
 trackers:               # other trackers to show on the map, e.g. Traccar or a car tracker
@@ -174,6 +199,14 @@ Setup steps and a comparison: **[docs/google-maps.md](docs/google-maps.md)**.
 
 This option comes from **Family Map** by [@woody4165](https://github.com/woody4165).
 
+## Updates
+
+When a new version is out, Home Assistant shows **Family Locator update available** under **Settings → Updates**,
+and admins see a banner at the top of the Family Locator map with what's new and an **Update** button.
+
+Want an email for every new version? On this GitHub page tap **Watch → Custom → Releases → Apply** (you need a free
+GitHub account).
+
 ## On your phone
 
 Home Assistant's phone apps can't show a live map as a home-screen widget, but you can get close:
@@ -199,7 +232,9 @@ Details and limits are in [SECURITY.md](SECURITY.md#authentication-and-authoriza
 ## Saved places and alerts
 
 - **Saved places:** tap **Add place** on the map, or use any Home Assistant zone. Phones get your saved places when they connect, so arrivals and departures are detected right on the phone.
-- **Alerts:** tap **New alert**. Choose who, what (arrives at, leaves, or hasn't left or arrived by a time), the place, the days, and which phones get notified. Alerts are saved as normal Home Assistant automations, so you can pause or delete them from the map.
+- **Edit a place:** tap **Edit** next to it to rename it, move it or change its size. Home's spot and size are set in Home Assistant (Settings → System → General).
+- **A place's own address:** in the place's form, fill in **Address to show**. While someone is there, the map shows that address instead of the one looked up from the map, which can be off by a house or two.
+- **Alerts:** tap **New alert**. Choose who, what (arrives at, leaves, or hasn't left or arrived by a time), the place, the days, and which phones get notified. Alerts are saved as normal Home Assistant automations, so you can pause, edit or delete them from the map.
 
 ## Crash check
 
@@ -228,11 +263,22 @@ Tap someone on the map, then **Driving report** (or the steering-wheel button ne
 - **Week picker:** the last four weeks; weeks start on Monday.
 - **Tiles with a trend against the week before:** all drives, speeding, hard braking and rapid acceleration.
 - **A four-week bar chart:** tap a tile to switch what it counts.
-- **Every drive, day by day:** where it started and ended, miles, minutes, top speed and any events.
+- **Every drive, day by day:** where it started and ended, miles, minutes, top speed and any events. Tap a drive to see it on the map, with a marker where each event happened; tap a marker to see what it was.
+- **Play it back:** press play under the map to watch the drive (or any trip) unfold, with the time and speed as it goes. Drag the slider to jump, and tap the speed button for 10× to 120×.
+
+### How speeding works
+
+- **Where the speed comes from:** each phone measures its own speed with GPS and sends it with every location. Nothing is needed in the car.
+- **One speeding speed for the whole family**, default **80 mph**. An admin changes it in the card: **⋮ → Settings → Speeding starts at** (or Settings → Devices & services → Family Locator → Configure). Pick what suits your family: 70 mph flags going well over a 55 or 65 mph highway, 80 mph only very fast driving.
+- **What counts:** driving at that speed or faster for **10 seconds or more**. Dropping under it for less than 30 seconds is still the same stretch, so one fast stretch is one event.
+- **Road speed limits aren't used.** It's one speed for every road.
+- **Only while driving**, so a GPS glitch at home can't count. A very short burst between two location reports can be missed.
+- **Speeding alerts:** Alerts → New alert → **Is speeding**, for one person or several. You get one notification per stretch, with how fast they were going.
+- Changing the speed applies to alerts straight away, and to driving reports (older weeks included) the next time they're opened.
 
 How it decides (all from the speed the phone reports, see [driving.py](custom_components/family_locator/driving.py)):
 - **Drive:** movement between stops of 8+ minutes. It must cover 0.25 mi and reach 15 mph, so walks don't count.
-- **Speeding:** at or over the speeding speed (default **80 mph**, change it in Settings) for 10+ seconds. One event per stretch.
+- **Speeding:** at or over the family's speeding speed (default **80 mph**, see [How speeding works](#how-speeding-works)) for 10+ seconds. One event per stretch.
 - **Hard braking:** losing about 10 mph in a second (0.45 g) from 15 mph or more. Crash-level stops are left to the crash check.
 - **Rapid acceleration:** gaining speed at 0.40 g or more.
 
@@ -264,7 +310,7 @@ actions:
 **Settings → Devices & services → Family Locator → Configure:**
 - **Keep location history for (days):** default 90.
 - **Switch phones to live tracking above this speed (mph).**
-- **Count it as speeding at or above this speed (mph):** default 80.
+- **Count it as speeding at or above this speed (mph):** default 80. Admins can also change it in the card: ⋮ → Settings.
 
 **Actions** you can use in your own automations:
 - `family_locator.watch`: put someone's phone in live mode for a number of minutes.
@@ -274,15 +320,40 @@ Both are admin-only when a person runs them from the dashboard; automations and 
 
 Each person also gets a `device_tracker.family_locator_<name>` entity (with status, speed, battery, drive time home and more), a phone battery sensor and a status sensor (`sensor.family_locator_<name>_status`). You can use them anywhere in Home Assistant.
 
-Speeds and distances follow your Home Assistant unit system (**Settings → System → General**), so metric homes see km/h and km.
+Speeds and distances follow your Home Assistant unit system (**Settings → System → General**), so metric homes see km/h and km. Anyone can change that just for themselves in the card: **⋮ → Settings → Units**.
+
+### Holiday decorations
+
+From December 1 to December 26 every year, the map gets Christmas lights, Santa hats, and a sleigh for whoever is
+driving (their name stays under it). It turns itself off on December 27. To turn it off sooner, tap **Turn off** in
+the Happy Holidays greeting, or turn off **Holiday decorations** in Settings. For a dashboard that should never show
+it, add `holiday: false` to the card.
+
+### The ⋮ menu
+
+The ⋮ button at the top of the card keeps everything else off the main screen:
+
+- **Settings** (just for you, saved to your login so they follow you to every device): units, show all movement and its
+  colours, who the map opens on, map style, 12- or 24-hour clock, language.
+- **Troubleshooting**: checks your own family's phones and says what to tap to fix anything it finds, then common
+  problems, everything fixed in earlier versions, and a link to the [full guide](docs/troubleshooting.md).
+- **What's new**: the version you have, whether an update is out, and what's in this release.
+
+### Tags and trackers
+
+Phones → **+ Add a tag or tracker** puts anything Home Assistant already tracks on the family map with its own name and
+icon: a Tile on the keys, an AirTag or SmartTag shared into Home Assistant, the car, a GPS tracker. Tags only update
+when a phone with their app passes nearby, so they can be minutes or hours behind.
 
 ## Troubleshooting
 
-See **[docs/troubleshooting.md](docs/troubleshooting.md)**. The most common fixes:
+See the **[troubleshooting and setup guide](docs/troubleshooting.md)**. The most common fixes:
 
 - **Android says "External configuration loading is disabled":** turn on OwnTracks → Preferences → Remote Control → Allow external configuration, then tap the link again.
 - **Someone jumps between two spots on the map:** they still have a second tracker, usually the Home Assistant app's location sharing. Turn off that app's location sensors, or remove that tracker from their Home Assistant person.
 - **iPhone updates are slow:** don't swipe OwnTracks closed, keep Background App Refresh on, and avoid Low Power Mode.
+- **Android stops reporting:** set OwnTracks battery use to **Unrestricted**.
+- **The card doesn't show or looks old after an update:** refresh the page, or in the phone app use Settings → Companion app → Reset frontend cache.
 
 ## Map services used
 
@@ -294,7 +365,7 @@ The map library (MapLibre) ships with the integration. The map uses free public 
   OwnTracks) come from **Family Map** by [@woody4165](https://github.com/woody4165), a project derived from
   Family Locator. Thank you for the idea, the approach and the collaboration!
 - Thanks to everyone who reported issues and suggested features: @iacsha, @rainman149, @HQOFIQ, @whistleon,
-  @richsimpson, @xgfreon and more.
+  @richsimpson, @xgfreon, @erhanmete (Turkish) and more.
 
 ## License
 
@@ -313,3 +384,17 @@ Family Locator is free and always will be. **If you'd like to support this proje
 <p align="center">
   <a href="https://www.paypal.me/sjock2006"><img src="https://img.shields.io/badge/Support%20on-PayPal-00457C?style=for-the-badge&logo=paypal&logoColor=white" alt="Support on PayPal"></a>
 </p>
+
+Set `hide_header: true` on a `custom:people-map-card` to hide the title and back button. The time selector moves to the right of the People heading. The menu remains available as an overlay. The default layout is unchanged.
+
+### Automatic overview zoom
+
+The overview smoothly pans and zooms to keep family members in view.
+Moving or zooming the map manually pauses automatic framing until you tap
+**Re-center**. Set `auto_zoom: false` to keep framing manual even after
+re-centering. Individual and trip views are unaffected.
+
+```yaml
+type: custom:people-map-card
+auto_zoom: true
+```
