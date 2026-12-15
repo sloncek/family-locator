@@ -203,8 +203,9 @@ class CrashWatch:
         msg = tr("{name} stopped suddenly from {speed} at {time} and {why}. Tap to see where.",
                  name=first, speed=self.fl.speed_text(case["from_mph"]), time=when, why=why_text)
         data = self._loud(f"fl_crash_alert_{mid}")
+        # Keep location coordinates out of external URLs.
+        data.update(self.fl.open_card() or {"clickAction": "/mobile-dashboard/home", "url": "/mobile-dashboard/home"})
         data.update({
-            "clickAction": "/mobile-dashboard/home", "url": "/mobile-dashboard/home",
             "actions": [
                 {"action": ACTION_ACK + mid + ":" + case["action_token"], "title": tr("Got it")},
             ],

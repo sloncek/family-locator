@@ -13,7 +13,7 @@ from typing import Any
 _LOGGER = logging.getLogger(__name__)
 
 I18N_DIR = Path(__file__).parent / "frontend" / "i18n"
-LANGS = ("de", "es", "fr", "it", "nl", "pt", "pl", "sv", "da", "nb", "fi", "cs")
+LANGS = ("de", "es", "fr", "it", "nl", "pt", "pl", "sv", "da", "nb", "fi", "cs", "tr")
 _DICTS: dict[str, dict[str, str]] = {}
 _DEFAULT = {"lang": "en"}
 _VAR = re.compile(r"\{(\w+)\}")

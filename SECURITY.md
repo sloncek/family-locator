@@ -1,7 +1,7 @@
 # Security and privacy
 
 Family Locator runs inside Home Assistant and handles highly sensitive family location data.
-This fork's 0.7.0 hardening and its limits are described in the
+This fork's hardening and its limits are described in the
 [security review and remediation plan](docs/security-review.md) and
 [upgrade guide](docs/security-upgrade.md).
 

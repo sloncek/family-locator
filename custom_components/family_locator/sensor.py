@@ -15,6 +15,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.util import dt as dt_util
 
+from . import movement
 from .const import (
     DOMAIN,
     SIGNAL_MEMBER_ADDED,
@@ -139,13 +140,16 @@ class MemberStatus(SensorEntity, RestoreEntity):
         place = self._place(p)
         if place:
             return place
-        mph, fresh = info.get("mph") or 0, (info.get("age") or 0) < 300
-        if fresh and mph >= 10:
+        # Driving holds through stop-and-go traffic and walking is still walking (movement.py).
+        motion = self._fl.motion(self._mid) if (info.get("age") or 0) < movement.HOLD_ROAD_S + 60 else None
+        if motion in ("drive", "drive_stopped"):
+            self._moved_at = time.time()
             return "Driving"
-        if fresh and mph >= 2:
+        if motion == "walk":
+            self._moved_at = time.time()
             return "Walking"
-        if st == STATUS_LIVE and self._label in MOVING:
-            return self._label  # stopped at a light: still on the way
+        if st == STATUS_LIVE and self._label == "Walking" and time.time() - getattr(self, "_moved_at", 0) < 120:
+            return "Walking"  # waiting to cross the road
         return "Away"
 
     def _refresh(self) -> None:

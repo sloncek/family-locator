@@ -28,7 +28,7 @@ CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 # The map card ships inside the integration and loads on every dashboard by itself:
 # no manual dashboard resource needed. Bump CARD_VERSION when the card changes so browsers reload it.
 CARD_URL = "/family_locator_static/family-locator.js"
-CARD_VERSION = "2.17.0"
+CARD_VERSION = "2.18.0"
 # The map library (MapLibre GL 6.4.1, BSD-3 licence) ships with the integration instead of coming from a CDN.
 # The card asks for it with its version in the URL, so browsers may cache these files for a long time.
 FRONTEND = Path(__file__).parent / "frontend"
@@ -106,6 +106,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 
 async def _reload(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    # Settings the hub reads live (the speeding speed, changed from the card) need no restart.
+    fl = hass.data.get(DOMAIN)
+    if fl is not None and getattr(fl, "skip_reload", False):
+        fl.skip_reload = False
+        return
     await hass.config_entries.async_reload(entry.entry_id)
 
 

@@ -82,7 +82,7 @@ def render_page(
 <div class="tabs"><button id="tca" class="{'' if ios else 'on'}" onclick="sc('a')">Android</button>
 <button id="tci" class="{'on' if ios else ''}" onclick="sc('i')">iPhone</button></div>
 <div id="ca" class="{'hide' if ios else ''}">{T("<b>First:</b> in OwnTracks open &#9776; &rarr; Preferences &rarr; Remote Control and turn on <b>Allow external configuration</b> (tap Enable). You can turn it back off once your phone is connected.")}</div>
-<div id="ci" class="{'' if ios else 'hide'}">{T("<b>First:</b> in OwnTracks tap the <b>&#9432;</b> button on the map, then <b>Settings</b> &rarr; <b>Remote Control</b> and turn on <b>Allow external configuration</b> (tap <b>Continue</b>). Without this, OwnTracks says &ldquo;URI or file configuration not allowed&rdquo;. You can turn it back off once your phone is connected.")}
+<div id="ci" class="{'' if ios else 'hide'}">{T("<b>First:</b> in OwnTracks tap the <b>&#9432;</b> button on the map, then <b>Settings</b> &rarr; <b>Remote Control</b> and turn on <b>Allow external configuration</b> (tap <b>Continue</b>). Without this, OwnTracks says &ldquo;URI or file configuration not allowed&rdquo;. You can turn it back off once your phone is connected.")}<br><br>{T("Still not allowed? Newer OwnTracks for iPhone (26.2.3 and later) turns this off again after an update. Check it is still on, and if you also see <b>Remote configuration</b> there, turn that on too. Then open the setup link again.")}
 <div class="note">{T("If OwnTracks says &ldquo;You need to setup your own OwnTracks server&rdquo;, just tap <b>Continue</b>. Your family's Home Assistant is the server, and the button below sets it up.")}</div></div>
 <div style="margin-top:10px">{T("Then come back here and tap the button. OwnTracks opens and sets itself up. If it asks to import a configuration, tap <b>Import</b> / <b>OK</b>.")}</div>
 <a class="btn go" id="go" aria-disabled="true">{T("Connect my phone")}</a>
@@ -131,6 +131,8 @@ def _findmy_step(url: str | None, ios: bool, T) -> str:
 
 FM_CSS = """
 label{display:block;font-weight:600;margin:12px 0 4px}
+label.keep{display:flex;gap:10px;align-items:flex-start;margin:14px 0 4px;font-weight:400;font-size:14px;line-height:1.4;color:#c5d6e6;cursor:pointer}
+label.keep input{width:22px;height:22px;margin:2px 0 0;flex:none;accent-color:#4fd1ff}
 input[type=email],input[type=password],input[type=text]{width:100%;padding:13px;border-radius:10px;border:1px solid #2c3d50;
 background:#0f1720;color:#e8eef5;font-size:17px}
 button.btn{width:100%;border:0;cursor:pointer}
